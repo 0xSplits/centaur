@@ -72,6 +72,48 @@ afterAll(async () => {
 });
 
 describe("discordbot", () => {
+  it("passes leading model and effort controls as turn settings, not prompt text", async () => {
+    const threadId = discordApi.nextId();
+    discordApi.seedThreadChannel(threadId, CHANNEL_ID);
+    for (const [directive, task, expected] of [
+      [
+        "--model=example/model -rsn high ",
+        "Review this PR",
+        { model: "example/model", reasoning: "high" },
+      ],
+      [
+        "Use example-model with low reasoning: ",
+        "Summarize this PR",
+        { model: "example-model", reasoning: "low" },
+      ],
+      [
+        "",
+        "> Use high reasoning: explain what this means",
+        { model: undefined, reasoning: undefined },
+      ],
+    ] as const) {
+      const messageId = await dispatchMessage({
+        channelId: threadId,
+        content: `<@${APP_ID}> ${directive}${task}`,
+        mention: true,
+        thread: { id: threadId, parentId: CHANNEL_ID },
+      });
+      await waitForSettle(threadId, messageId);
+
+      const execution = codexApi.executes.find(
+        ({ body }) => body.idempotency_key === messageId,
+      );
+      const line = JSON.parse(execution!.body.input_lines[0]!);
+      expect({ model: line.model, reasoning: line.reasoning }).toEqual(expected);
+      const prompt = line.message.content[0].text;
+      if (directive) {
+        expect(prompt).toBe(task);
+      } else {
+        expect(prompt).toContain(task);
+      }
+    }
+  });
+
   it("syncs thread context, forwards subscribed messages, and renders execute streams append-only", async () => {
     const state = createMemoryState();
     await state.connect();
