@@ -2,6 +2,7 @@ import type { RustSessionStreamEvent } from "@centaur/harness-events";
 import { isRetryableCodexErrorNotification } from "@centaur/rendering";
 import type { Attachment, Message } from "chat";
 import { withDiscordEmbedText } from "./discord-starter";
+import { parseTurnPrompt, type TurnOverrides } from "./turn-overrides";
 import type {
   DiscordbotApiAttachment,
   DiscordbotApiMessage,
@@ -441,7 +442,7 @@ async function executeSession(
   const body: DiscordbotExecuteSessionRequest = {
     idempotency_key: message.id,
     metadata: sessionMetadata(message, { action: "execute" }),
-    input_lines: toCodexInputLines(message, threadId),
+    input_lines: toCodexInputLines(message, threadId, options),
     ...(options.idleTimeoutMs === undefined
       ? {}
       : { idle_timeout_ms: options.idleTimeoutMs }),
@@ -604,35 +605,66 @@ function sessionMetadata(
 export function toCodexInputLines(
   message: DiscordbotApiMessage,
   threadId: string,
+  options?: Pick<DiscordbotOptions, "applicationId" | "mentionRoleIds">,
 ): string[] {
+  const { text, ...overrides } = discordTurnPrompt(message, options) ?? {};
+  const turnMessage = text === undefined ? message : { ...message, text };
   const staged = new Map<DiscordbotApiAttachment, string>();
   const lines: string[] = [];
-  for (const attachment of message.attachments) {
+  for (const attachment of turnMessage.attachments) {
     if (!attachment.dataBase64) continue;
-    const inlineLine = toCodexInputLineWithStaged(message, threadId, staged);
+    const inlineLine = toCodexInputLineWithStaged(
+      turnMessage,
+      threadId,
+      staged,
+      overrides,
+    );
     if (
       inlineLine.length <= MAX_CODEX_INPUT_LINE_CHARS &&
       attachment.dataBase64.length <= MAX_CODEX_INPUT_LINE_CHARS
     ) {
       continue;
     }
-    const stagedAttachmentId = `att-${message.id}-${staged.size + 1}`;
+    const stagedAttachmentId = `att-${turnMessage.id}-${staged.size + 1}`;
     staged.set(attachment, stagedAttachmentId);
     lines.push(...stagedAttachmentInputLines(attachment, stagedAttachmentId));
   }
-  lines.push(toCodexInputLineWithStaged(message, threadId, staged));
+  lines.push(toCodexInputLineWithStaged(turnMessage, threadId, staged, overrides));
   return lines;
+}
+
+/** Only the human-authored message can select settings, not embeds or webhooks. */
+function discordTurnPrompt(
+  message: DiscordbotApiMessage,
+  options?: Pick<DiscordbotOptions, "applicationId" | "mentionRoleIds">,
+) {
+  const raw = isJsonObject(message.raw) ? message.raw : undefined;
+  if (message.author.isBot || raw?.webhook_id) return;
+  const text = typeof raw?.content === "string" ? raw.content : message.text;
+  const withoutBotMention = text.replace(
+    /^\s*<@([!&]?)(\d+)>\s*/,
+    (mention: string, kind: string, id: string) =>
+      (kind === "&"
+        ? options?.mentionRoleIds?.includes(id)
+        : id === options?.applicationId)
+        ? ""
+        : mention,
+  );
+  const prompt = parseTurnPrompt(withoutBotMention);
+  if (prompt) return { ...prompt, text: withDiscordEmbedText(prompt.text, raw) };
 }
 
 function toCodexInputLineWithStaged(
   message: DiscordbotApiMessage,
   threadId: string,
   staged: Map<DiscordbotApiAttachment, string>,
+  overrides: TurnOverrides,
 ): string {
   return JSON.stringify({
     type: "user",
     thread_key: threadId,
     trace_metadata: sessionMetadata(message, { action: "execute" }),
+    ...overrides,
     message: {
       role: "user",
       content: codexInputContent(message, staged),

@@ -19,6 +19,19 @@ the Rust `api-rs` control plane is unchanged (`discord:…` thread keys flow thr
   users chime in mid-run. On settle the 👀 flips to ✅ (or ❌); no bot message is ever edited or
   deleted.
 
+### Model and reasoning overrides
+
+Put controls before the task in a message that starts a turn, for example:
+
+- `@centaur --model example-model -rsn high Review this PR`
+- `@centaur Use example-model with high reasoning: Review this PR`
+- `@centaur Use high reasoning: Review this PR`
+
+You can also set just the model (`--model example-model` or `Use model example-model:`).
+Choose a model and effort supported by your deployment; the configured provider and persona
+policy still apply. These controls do not change an in-progress turn. Codex can retain settings
+within a thread; start a new thread to return to the deployment defaults.
+
 ## Ingress model
 
 Discord delivers normal messages over a **Gateway WebSocket** (outbound), not HTTP webhooks. The
