@@ -1,4 +1,4 @@
-{{- $companyContext := .Values.experimentalCompanyContext }}
+{{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
 {{- if $companyContext.enabled }}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "company-context") }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
@@ -31,6 +31,8 @@ metadata:
 {{ include "centaur.componentLabels" (dict "root" . "component" "company-context") | nindent 4 }}
 spec:
   replicas: {{ $companyContext.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "company-context") | nindent 6 }}
@@ -62,6 +64,9 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sDATABASE_URL" $prefix }}
+            # The same keyword search backend api-rs migrates the database with.
+            - name: DATABASE_TEXT_SEARCH
+              value: {{ get .Values.apiRs.extraEnv "DATABASE_TEXT_SEARCH" | default (ternary "paradedb" (default "postgres" .Values.externalDatabase.textSearch) .Values.postgres.enabled) | quote }}
             - name: IRON_CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -87,8 +92,8 @@ spec:
               value: {{ $companyContext.indexers.granola.enabled | quote }}
             - name: COMPANY_CONTEXT_SLACK_ENABLED
               value: {{ $companyContext.indexers.slack.enabled | quote }}
-            - name: COMPANY_CONTEXT_IMPORTED_ENABLED
-              value: {{ $companyContext.indexers.imported.enabled | quote }}
+            - name: COMPANY_CONTEXT_CUSTOM_ENABLED
+              value: {{ $companyContext.indexers.custom.enabled | quote }}
             - name: COMPANY_CONTEXT_GOOGLE_OAUTH_APP_SLUG
               value: {{ $companyContext.googleOauthAppSlug | quote }}
             - name: COMPANY_CONTEXT_GRANOLA_OAUTH_APP_SLUG
@@ -99,8 +104,8 @@ spec:
               value: {{ $companyContext.calendarHistoryDays | quote }}
             - name: COMPANY_CONTEXT_GRANOLA_SYNC_INTERVAL_SECONDS
               value: {{ $companyContext.granolaSyncIntervalSeconds | quote }}
-            - name: COMPANY_CONTEXT_IMPORTED_PROJECT_INTERVAL_SECONDS
-              value: {{ $companyContext.importedProjectIntervalSeconds | quote }}
+            - name: COMPANY_CONTEXT_CUSTOM_PROJECT_INTERVAL_SECONDS
+              value: {{ $companyContext.customProjectIntervalSeconds | quote }}
             - name: COMPANY_CONTEXT_SLACK_OAUTH_APP_SLUG
               value: {{ $console.slackDmSync.oauthAppSlug | default "slack" | quote }}
             - name: COMPANY_CONTEXT_SLACK_DISCOVERY_INTERVAL_SECONDS
@@ -113,6 +118,8 @@ spec:
               value: {{ $companyContext.slackThreadWorkerConcurrency | quote }}
             - name: COMPANY_CONTEXT_SLACK_HISTORY_DAYS
               value: {{ $companyContext.slackHistoryDays | quote }}
+            - name: COMPANY_CONTEXT_SLACK_THREAD_REFRESH_DAYS
+              value: {{ $companyContext.slackThreadRefreshDays | quote }}
             - name: SLACK_BOT_TOKEN
               valueFrom:
                 secretKeyRef:
