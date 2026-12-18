@@ -1346,13 +1346,48 @@ describe("discordbot", () => {
     expect(codexApi.executes).toHaveLength(1);
   });
 
-  it("answers only in allowlisted channels and the threads under them", async () => {
-    bot = createTestBot({ channelAllowlist: [CHANNEL_ID] });
+  it("answers status and subscribed health mentions without starting a session", async () => {
+    bot = createTestBot({
+      channelAllowlist: [CHANNEL_ID],
+      statusChannelAllowlist: [CHANNEL_ID],
+      fetch: async (url, init) => {
+        if (String(url) === `${codexApi.url}/api/status`) {
+          return Response.json({ ok: true });
+        }
+        return fetch(url, init);
+      },
+    });
+    const threadId = discordApi.nextId();
+    discordApi.seedThreadChannel(threadId, CHANNEL_ID);
+    for (const [index, command] of ["status", "health?"].entries()) {
+      await dispatchMessage({
+        channelId: threadId,
+        content: `<@${APP_ID}> ${command}`,
+        mention: true,
+        thread: { id: threadId, parentId: CHANNEL_ID },
+      });
+      await waitFor(
+        () =>
+          discordApi
+            .messagesIn(threadId)
+            .filter((message) => message.content.includes("status** · api-rs"))
+            .length === index + 1,
+      );
+    }
+    expect(codexApi.creates).toHaveLength(0);
+    expect(codexApi.executes).toHaveLength(0);
+  });
+
+  it("enforces the channel policy before the status opt-in", async () => {
+    bot = createTestBot({
+      channelAllowlist: [CHANNEL_ID],
+      statusChannelAllowlist: [OTHER_CHANNEL_ID],
+    });
 
     // A mention in a channel off the allowlist is dropped before any mutation.
     await dispatchMessage({
       channelId: OTHER_CHANNEL_ID,
-      content: `<@${APP_ID}> from another channel`,
+      content: `<@${APP_ID}> status`,
       mention: true,
     });
     await sleep(50);
@@ -1366,7 +1401,7 @@ describe("discordbot", () => {
     discordApi.seedThreadChannel(threadId, CHANNEL_ID);
     const mentionId = await dispatchMessage({
       channelId: threadId,
-      content: `<@${APP_ID}> from a thread under the allowlisted channel`,
+      content: `<@${APP_ID}> status`,
       mention: true,
       thread: { id: threadId, parentId: CHANNEL_ID },
     });

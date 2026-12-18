@@ -354,6 +354,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             ],
         )
         .methods(
+            "/api/status",
+            get(crate::status::status_report),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
             "/api/slack/bots",
             get(get_active_slack_bots),
             [(Method::GET, Capability::SlackBotsRead)],
