@@ -329,8 +329,11 @@ mod tests {
         .unwrap()
         .unwrap();
         let app = crate::build_router_with_app_state(
-            AppState::unready(crate::ApiAuthConfig::testing("test-secret"))
-                .with_console_session(config),
+            AppState::unready(crate::ApiAuthConfig::testing_with_slack_ingress(
+                "test-ingress-key",
+                "test-secret",
+            ))
+            .with_console_session(config),
         );
 
         // api-rs health and metrics routes are not on the Console host.
@@ -342,6 +345,7 @@ mod tests {
             (Method::POST, "/oauth/token"),
             (Method::GET, "/.well-known/oauth-protected-resource"),
             (Method::GET, "/api/session/slack:example"),
+            (Method::GET, "/api/status"),
             (Method::POST, "/api/webhooks/example"),
         ] {
             let response = send(&app, CONSOLE_HOST, method, path, &[]).await;
@@ -360,6 +364,15 @@ mod tests {
             StatusCode::OK
         );
         // `AppState::unready` is exactly what a starting pod looks like.
+        let status = send(
+            &app,
+            INTERNAL_HOST,
+            Method::GET,
+            "/api/status",
+            &[("authorization", "Bearer test-ingress-key")],
+        )
+        .await;
+        assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             send(&app, INTERNAL_HOST, Method::GET, "/readyz", &[])
                 .await
