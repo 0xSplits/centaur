@@ -1,19 +1,20 @@
 //! Tests against a Postgres database holding Console's schema.
 //!
-//! Set `CONSOLE_DB_TEST_DATABASE_URL` to a database prepared with Console's
-//! `bin/rails db:prepare`. Each test inserts uniquely named rows, so tests can
+//! Set `CONSOLE_DB_TEST_DATABASE_URL` to a database migrated with
+//! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test inserts uniquely named rows, so tests can
 //! share one database and run in parallel.
-
-use std::env;
 
 use active_record_encryption::ActiveRecordEncryption;
 use centaur_console_db::{
-    ApiClient, ApiClientPrincipal, REDACTED, SecretValues, SlackChannelPermission, Subject,
-    api_client_principals, build_config, find_api_client, find_direct_slack_channel_permission,
-    find_principal, find_principal_by_foreign_id, find_user_id_by_email, models::Config,
+    ApiClient, ApiClientPrincipal, REDACTED, SecretValues, Subject, api_client_principals,
+    build_config, find_api_client, find_principal, find_principal_by_foreign_id, models::Config,
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
+
+mod common;
+
+use common::database;
 
 const PRIMARY_KEY: &str = "dev_ar_encryption_primary_key_0000000000000000";
 const SALT: &str = "dev_ar_encryption_key_derivation_salt_000000000";
@@ -21,24 +22,6 @@ const SALT: &str = "dev_ar_encryption_key_derivation_salt_000000000";
 const ENCRYPTED: &str =
     r#"{"p":"xOiyro9XYBkfABUF","h":{"iv":"pCjJC5SxH78ZN0Nm","at":"s9DIUyHAkF8ZAthKO6ROtw=="}}"#;
 const PLAINTEXT: &str = "known secret";
-
-async fn database() -> Option<PgPool> {
-    let Ok(url) = env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
-        assert!(
-            env::var_os("CI").is_none(),
-            "CONSOLE_DB_TEST_DATABASE_URL must be set in CI"
-        );
-        eprintln!("skipping: set CONSOLE_DB_TEST_DATABASE_URL to a database with Console's schema");
-        return None;
-    };
-    Some(
-        PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .expect("connect to the test database"),
-    )
-}
 
 struct Fixture {
     pool: PgPool,
@@ -82,10 +65,10 @@ impl Fixture {
     }
 
     async fn grant(&self, principal: i64, column: &str, secret: i64) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO grants (principal_id, {column}, priority, created_by_id, created_at, updated_at) \
              VALUES ($1, $2, 100, $3, now(), now())"
-        ))
+        )))
         .bind(principal)
         .bind(secret)
         .bind(self.admin)
@@ -95,10 +78,10 @@ impl Fixture {
     }
 
     async fn rule(&self, column: &str, secret: i64, host: &str) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO request_rules ({column}, host, position, created_at, updated_at) \
              VALUES ($1, $2, 0, now(), now())"
-        ))
+        )))
         .bind(secret)
         .bind(host)
         .execute(&self.pool)
@@ -145,10 +128,10 @@ impl Fixture {
         secret: Option<&str>,
         broker: Option<i64>,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO secret_sources ({column}, source_type, config, secret, broker_credential_id, created_at, updated_at) \
              VALUES ($1, $2, '{{}}', $3, $4, now(), now())"
-        ))
+        )))
         .bind(owner)
         .bind(source_type)
         .bind(secret)
@@ -283,10 +266,11 @@ async fn redacted_config_is_the_live_config_without_secret_values() {
         SecretValues::Live(&encryption),
         &subject,
         None,
+        None,
     )
     .await
     .unwrap();
-    let redacted = build_config(&fixture.pool, SecretValues::Redacted, &subject, None)
+    let redacted = build_config(&fixture.pool, SecretValues::Redacted, &subject, None, None)
         .await
         .unwrap();
 
@@ -367,32 +351,6 @@ async fn reads_principals_users_and_direct_slack_permissions() {
     );
     assert_eq!(
         find_principal_by_foreign_id(&fixture.pool, &fixture.name("missing"))
-            .await
-            .unwrap(),
-        None
-    );
-
-    assert_eq!(
-        find_user_id_by_email(
-            &fixture.pool,
-            &format!("admin-{}@example.com", fixture.unique)
-        )
-        .await
-        .unwrap(),
-        Some(fixture.admin)
-    );
-    assert_eq!(
-        find_direct_slack_channel_permission(&fixture.pool, principal, "D12345678")
-            .await
-            .unwrap(),
-        Some(SlackChannelPermission {
-            upload_enabled: true,
-            download_enabled: false,
-            history_enabled: true,
-        })
-    );
-    assert_eq!(
-        find_direct_slack_channel_permission(&fixture.pool, principal, "D99999999")
             .await
             .unwrap(),
         None

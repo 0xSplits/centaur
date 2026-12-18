@@ -215,10 +215,19 @@ async fn exec(
 ) -> Response {
     let started = Instant::now();
     // api-rs sends the MCP tool call's trace context; the cell's spans join it.
+    let mcp_thread_key = std::env::var("CENTAUR_MCP_PRINCIPAL_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|principal| format!("mcp:{principal}"));
     request.trace = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
-        .and_then(TraceParent::parse);
+        .and_then(TraceParent::parse)
+        .map(|trace| match mcp_thread_key.as_deref() {
+            Some(thread_key) => trace.with_thread_key(thread_key),
+            None => trace,
+        });
     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
         tracing::warn!(route = "/exec", "busy");
         return busy();
@@ -257,7 +266,7 @@ async fn search_tools(
 ) -> Response {
     let catalog = state.engine.catalog();
     let limit = search::limit(request.limit);
-    let results = catalog.search(&request.query, limit, request.policy.as_ref());
+    let results = catalog.search(&request.query, limit, request.policy.as_ref(), false);
     tracing::info!(
         route = "/search",
         query = %truncate(&request.query, MAX_LOG_TEXT_CHARS),
@@ -281,7 +290,7 @@ struct LoadRequest {
 
 async fn load(State(state): State<AppState>, Json(request): Json<LoadRequest>) -> Response {
     let catalog = state.engine.catalog();
-    let connector = catalog.find(&request.tool, request.policy.as_ref());
+    let connector = catalog.find(&request.tool, request.policy.as_ref(), false);
     tracing::info!(route = "/load", tool = %request.tool, found = connector.is_some(), "request");
     let Some(connector) = connector else {
         return (
@@ -317,8 +326,8 @@ async fn catalog(State(state): State<AppState>, Query(query): Query<ToolsQuery>)
     let policy = allowlist(query.tools.as_deref()).map(Policy::from_allowlist);
     let catalog = state.engine.catalog();
     Json(json!({
-        "connectors": catalog.visible(policy.as_ref()).collect::<Vec<_>>(),
-        "brief": catalog.brief(policy.as_ref()),
+        "connectors": catalog.visible(policy.as_ref(), false).collect::<Vec<_>>(),
+        "brief": catalog.brief(policy.as_ref(), false),
         "catalog_revision": catalog.revision,
     }))
     .into_response()

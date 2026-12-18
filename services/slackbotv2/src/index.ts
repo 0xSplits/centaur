@@ -36,7 +36,7 @@ import { conflateChatSdkStream } from './conflate'
 import {
   buildGenerativeUiCard,
   extractGenerativeUiBlocks,
-  generativeUiBlockAsCode,
+  GENERATIVE_UI_FAILED_NOTE,
   generativeUiNoteFingerprint,
   GenerativeUiSpecError,
   generativeUiTurnNote,
@@ -68,7 +68,6 @@ import {
   serializeAttachment,
   serializeMessageLinks,
   serializeMessage,
-  SESSION_PROGRESS_UPDATE_EVENT,
   SESSION_STEERING_DELIVERED_EVENT,
   SESSION_STEERING_FAILED_EVENT,
   sessionStreamError,
@@ -98,6 +97,7 @@ import {
   extractMessageOverrides,
   extractPersonaOverride,
   isHarnessEnabled,
+  isMultiProviderHarness,
   namesRequestedSelection,
   validateStrategyOverrides,
   type HarnessOverrides
@@ -216,11 +216,6 @@ const RENDER_RECOVERY_MAX_THREAD_FAILURES = 5
 const RENDER_RETRY_INITIAL_DELAY_MS = 250
 const RENDER_RETRY_MAX_DELAY_MS = 5_000
 const ASSISTANT_STATUS_MAX_CHARS = 50
-// Outlives render recovery, which only replays obligations up to a day old.
-const PROGRESS_UPDATE_DEDUPE_TTL_MS = 2 * 24 * 60 * 60 * 1000
-// Recovery replays every update of a long execution at once; only recent ones
-// still describe what the agent is doing.
-const PROGRESS_UPDATE_MAX_AGE_MS = 2 * 60 * 1000
 const SLACK_TASK_DETAILS_MAX_CHARS = 256
 const SLACK_FALLBACK_TEXT_MAX_CHARS = 35_000
 // Leave room below Slack's 12,000-character limit for adapter mention and emoji expansion.
@@ -1583,10 +1578,15 @@ function createDefaultState(options: SlackbotV2Options, logger: Logger): StateAd
   // while the pod's network is still being programmed at startup). With no
   // listener, node-postgres rethrows it as an uncaught exception and the process
   // crashes/spews. Logging and swallowing lets the pool reconnect on the next query.
-  const pool = new pg.Pool({ connectionString: options.postgresUrl })
-  pool.on('error', error => {
-    stateLogger.warn('postgres pool error', { error: errorMessage(error) })
-  })
+  const pool =
+    options.postgresPool ??
+    (() => {
+      const owned = new pg.Pool({ connectionString: options.postgresUrl })
+      owned.on('error', error => {
+        stateLogger.warn('postgres pool error', { error: errorMessage(error) })
+      })
+      return owned
+    })()
   return createPostgresState({
     client: pool,
     keyPrefix: options.stateKeyPrefix ?? 'centaur-slackbotv2',
@@ -2171,10 +2171,15 @@ async function syncThreadMessageToSession(
   const selectedHarnessType =
     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
-  const modelHarness = validateStrategyOverrides({
+  const rawModelHarness = validateStrategyOverrides({
     model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
       ? undefined : effectiveOverrides.model ?? channelDefault?.model
-  }).harnessType ?? selectedHarnessType
+  }).harnessType
+  const modelHarness =
+    isMultiProviderHarness(selectedHarnessType) &&
+    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode')
+      ? selectedHarnessType
+      : rawModelHarness ?? selectedHarnessType
   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'
@@ -2192,7 +2197,11 @@ async function syncThreadMessageToSession(
       fallback_harness: fallbackHarness
     })
   }
-  const resolvedHarnessType = effectiveOverrides.harnessType ?? channelDefault?.harnessType
+  // Only explicit user/sticky selections override persona defaults or restart
+  // existing threads; a channel default harness rides default_harness_type.
+  const explicitHarnessType = effectiveOverrides.harnessType
+  const defaultHarnessType = channelDefault?.harnessType ?? input.options.defaultHarnessType
+  const effectiveHarnessType = explicitHarnessType ?? defaultHarnessType ?? 'codex'
   // A `null` sticky model/provider is a tombstone from a harness switch: honor
   // it, don't re-pair a stale channel default with the new harness. Only
   // `undefined` (never set) falls through to the channel default.
@@ -2220,7 +2229,7 @@ async function syncThreadMessageToSession(
         : overrides.personaId
           ? 'flag'
           : 'channel'
-  const effectiveHarnessType = resolvedHarnessType ?? input.options.defaultHarnessType ?? 'codex'
+
   // Without an explicit override or channel default the harness runs its
   // configured default (CLAUDE_MODEL/CODEX_MODEL, else the baked harness
   // config); show and record that instead of dropping the model entirely.
@@ -2353,7 +2362,8 @@ async function syncThreadMessageToSession(
     executeMessage: shouldStartExecution ? serializedMessage : undefined,
     // Sticky harness changes only apply when a message starts an execution;
     // restarting the thread out from under an active execution would kill it.
-    harnessType: shouldStartExecution ? resolvedHarnessType : undefined,
+    harnessType: shouldStartExecution ? explicitHarnessType : undefined,
+    defaultHarnessType: shouldStartExecution ? defaultHarnessType : undefined,
     metadataHarnessType: shouldStartExecution ? effectiveHarnessType : undefined,
     messages: messagesToAppend,
     model: shouldStartExecution ? resolvedModel : undefined,
@@ -2564,7 +2574,7 @@ async function syncThreadMessageToSession(
     return
   }
 
-  let responseContextBlock: SlackContextBlock | undefined
+  let responseContextParams: Parameters<typeof buildSlackResponseContextBlock>[0] | undefined
   let stoppedBeforeExecute = false
   try {
     await thread.setState({ activeExecution: true, activeTurnMessageId: serializedMessage.id })
@@ -2576,7 +2586,24 @@ async function syncThreadMessageToSession(
           || (input.proactive === true && proactiveMuted(latest))
         return !stoppedBeforeExecute
       },
-      onExecutionStarted: commitExecutionStarted,
+      onExecutionStarted: async execution => {
+        // Prefer the effective model/reasoning reported by the API/brain over
+        // pre-execution estimates (e.g. principal default bots or brain defaults).
+        if (responseContextParams && (execution.model || execution.reasoning)) {
+          const execModel = execution.model?.trim() || undefined
+          const execReasoning = execution.reasoning?.trim() || undefined
+          responseContextParams = {
+            ...responseContextParams,
+            model: execModel ?? responseContextParams.model,
+            reasoning: execReasoning ?? responseContextParams.reasoning,
+            provider:
+              execModel && execModel !== responseContextParams.model
+                ? undefined
+                : responseContextParams.provider
+          }
+        }
+        await commitExecutionStarted(execution)
+      },
       onMessagesAppended: commitMessagesAppended,
       onSessionCreated: async outcome => {
         const fallbackNotice = personaFallbackNotice(
@@ -2601,7 +2628,7 @@ async function syncThreadMessageToSession(
         }
         const harnessType = outcome.harnessType ?? effectiveHarnessType
         forwardInput.metadataHarnessType = harnessType
-        // A persona-pinned model overrides any model or provider selection.
+        // A persona- or bot-pinned model overrides any model or provider selection.
         const personaModel = outcome.personaModel
         let model = effectiveModel
         let reasoning = effectiveReasoning
@@ -2633,7 +2660,7 @@ async function syncThreadMessageToSession(
             resolved_harness_type: harnessType
           })
         }
-        responseContextBlock = buildSlackResponseContextBlock({
+        responseContextParams = {
           harnessType,
           metadataEnabled: includeResponseMetadata,
           provider: personaModel ? undefined : resolvedProvider,
@@ -2644,7 +2671,7 @@ async function syncThreadMessageToSession(
             input.options.responseServiceTierEnabled === true && (personaModel || !resolvedProvider || resolvedProvider === 'openai')
               ? defaultServiceTierForHarness(harnessType)
               : undefined
-        })
+        }
       },
       onSessionRestarted: handleSessionRestarted
     })
@@ -2662,6 +2689,9 @@ async function syncThreadMessageToSession(
       recordForward(input.mode, 'stopped', traceStartedAtMs)
       return
     }
+    const responseContextBlock = responseContextParams
+      ? buildSlackResponseContextBlock(responseContextParams)
+      : undefined
     scheduleExecutionRender(
       thread,
       serializedMessage,
@@ -3154,19 +3184,18 @@ async function renderFallbackFinalAnswer(
       })
       return { lastEventId }
     }
-    // With generative UI on, a valid json-render block leaves the markdown and
-    // becomes a card posted after it; a rejected block stays in the markdown
-    // as code so nothing is lost.
+    // With generative UI on, json-render blocks always leave the markdown: a
+    // valid one becomes a card posted after it, a rejected one is dropped (the
+    // logs keep the reason) so a raw spec never reaches the reader.
     const generativeUi = generativeUiEnabled(options) && !source.plainTextOnly
       ? extractGenerativeUiBlocks(text)
       : undefined
-    let markdownText = text
+    let markdownText = generativeUi && generativeUi.blockCount > 0 ? generativeUi.markdown : text
     let card: CardElement | undefined
     let cardBlock: string | undefined
     if (generativeUi?.block !== undefined) {
       try {
         card = buildGenerativeUiCard(generativeUi.block, options.generativeUi?.limits)
-        markdownText = generativeUi.markdown
         cardBlock = generativeUi.block
       } catch (error) {
         recordGenerativeUiRejection(generativeUiFailure(error), generativeUi.block, options, trace)
@@ -3183,8 +3212,8 @@ async function renderFallbackFinalAnswer(
     let cardOnlyPosted = false
     if (card && cardBlock !== undefined && !markdownText.trim()) {
       // The answer was only a card: it takes the place of the markdown post.
-      // A Slack rejection or timeout falls back to the block as code below,
-      // so the answer is never lost.
+      // A Slack rejection or timeout falls back to a short note below, so the
+      // thread never ends on an empty reply.
       const onlyCard = card
       try {
         const sent = await withSlackApiTimeout(options, 'post generative ui card', () =>
@@ -3206,9 +3235,11 @@ async function renderFallbackFinalAnswer(
           options,
           trace
         )
-        markdownText = generativeUiBlockAsCode(cardBlock)
       }
       card = undefined
+    }
+    if (!cardOnlyPosted && generativeUi && generativeUi.blockCount > 0 && !markdownText.trim()) {
+      markdownText = GENERATIVE_UI_FAILED_NOTE
     }
     if (!cardOnlyPosted) {
       const fallbackMarkdown = truncateSlackText(
@@ -3903,7 +3934,6 @@ async function renderExecutionStream(
     phase_ms: elapsedMs(titleStartedAtMs)
   })
   const capture = { diverged: false }
-  const answerStream: AnswerStreamProgress = { started: false }
   let visibleStream: FirstChunkStream | null = null
   try {
     const taskDisplayMode = slackStreamTaskDisplayMode(options)
@@ -3918,13 +3948,11 @@ async function renderExecutionStream(
                   stream,
                   statusTracker,
                   options,
-                  trace,
-                  answerStream
+                  trace
                 ),
                 rendererOptions(thread, options, capture, trace, statusTracker)
               ),
-              taskDisplayMode,
-              answerStream
+              taskDisplayMode
             )
           ),
           generativeUi
@@ -3978,7 +4006,6 @@ async function renderRecoveredExecutionStream(
     phase_ms: elapsedMs(titleStartedAtMs)
   })
   const capture = { diverged: false }
-  const answerStream: AnswerStreamProgress = { started: false }
   let visibleStream: FirstChunkStream | null = null
   try {
     const taskDisplayMode = slackStreamTaskDisplayMode(options)
@@ -3993,13 +4020,11 @@ async function renderRecoveredExecutionStream(
                   stream,
                   statusTracker,
                   options,
-                  trace,
-                  answerStream
+                  trace
                 ),
                 rendererOptions(thread, options, capture, trace, statusTracker)
               ),
-              taskDisplayMode,
-              answerStream
+              taskDisplayMode
             )
           ),
           generativeUi
@@ -4066,8 +4091,9 @@ function generativeUiFailure(error: unknown): GenerativeUiFailure {
 
 /**
  * Posts the card for the json-render block captured while the answer
- * streamed, or the block as a code block when it cannot become a card. The
- * prose is already in Slack by now, so nothing here fails the render.
+ * streamed. A block that cannot become a card is dropped; only an answer with
+ * no prose gets a short note instead. The prose is already in Slack by now,
+ * so nothing here fails the render.
  */
 async function deliverGenerativeUiCard(
   thread: Thread,
@@ -4079,11 +4105,12 @@ async function deliverGenerativeUiCard(
   // Take the blocks so a second call for the same render posts nothing.
   const blocks = capture.blocks.splice(0)
   const block = blocks[0]!
+  const proseEmitted = capture.proseEmitted === true
   if (blocks.length > 1) {
-    // Only the first block left the stream; the others rendered as code.
-    await postRejectedGenerativeUiBlock(
+    await rejectGenerativeUiCard(
       thread,
       block,
+      proseEmitted,
       { reason: 'multiple_blocks', issues: [`${blocks.length} json-render blocks in one answer`] },
       options,
       trace
@@ -4094,19 +4121,23 @@ async function deliverGenerativeUiCard(
   try {
     card = buildGenerativeUiCard(block, options.generativeUi?.limits)
   } catch (error) {
-    await postRejectedGenerativeUiBlock(thread, block, generativeUiFailure(error), options, trace)
+    await rejectGenerativeUiCard(thread, block, proseEmitted, generativeUiFailure(error), options, trace)
     return
   }
-  await postGenerativeUiCard(thread, card, block, options, trace)
+  await postGenerativeUiCard(thread, card, block, options, trace, proseEmitted)
 }
 
-/** Posts a validated card; a Slack rejection falls back to the block as code. */
+/**
+ * Posts a validated card. A Slack rejection drops it, with a short note only
+ * when the answer has no prose (`proseEmitted` false).
+ */
 async function postGenerativeUiCard(
   thread: Thread,
   card: CardElement,
   block: string,
   options: SlackbotV2Options,
-  trace?: SlackbotV2Trace
+  trace?: SlackbotV2Trace,
+  proseEmitted = true
 ): Promise<string | undefined> {
   try {
     const sent = await withSlackApiTimeout(options, 'post generative ui card', () => thread.post(card))
@@ -4117,9 +4148,10 @@ async function postGenerativeUiCard(
     })
     return sent?.id
   } catch (error) {
-    await postRejectedGenerativeUiBlock(
+    await rejectGenerativeUiCard(
       thread,
       block,
+      proseEmitted,
       { reason: 'post_failed', issues: [errorMessage(error)] },
       options,
       trace
@@ -4149,23 +4181,19 @@ function recordGenerativeUiRejection(
   )
 }
 
-async function postRejectedGenerativeUiBlock(
+async function rejectGenerativeUiCard(
   thread: Thread,
   block: string,
+  proseEmitted: boolean,
   failure: GenerativeUiFailure,
   options: SlackbotV2Options,
   trace?: SlackbotV2Trace
 ): Promise<void> {
   recordGenerativeUiRejection(failure, block, options, trace)
+  if (proseEmitted) return
   try {
     await withSlackApiTimeout(options, 'post generative ui fallback', () =>
-      thread.post({
-        markdown: truncateSlackText(
-          generativeUiBlockAsCode(block),
-          SLACK_FALLBACK_MARKDOWN_MAX_CHARS,
-          'json-render block'
-        )
-      })
+      thread.post({ markdown: GENERATIVE_UI_FAILED_NOTE })
     )
   } catch (error) {
     traceLog(
@@ -4330,20 +4358,15 @@ async function* slackSafeChatSdkStream(
 type SlackStreamTaskDisplayMode = NonNullable<SlackbotV2Options['streamTaskDisplayMode']>
 
 function slackStreamTaskDisplayMode(options: SlackbotV2Options): SlackStreamTaskDisplayMode {
-  return options.streamTaskDisplayMode ?? (options.activitySummaryStatusEnabled ? 'none' : 'plan')
+  return options.streamTaskDisplayMode ?? (options.activitySummaryStatusEnabled ? 'timeline' : 'plan')
 }
-
-/** Marks when the streamed answer message has visible content. */
-type AnswerStreamProgress = { started: boolean }
 
 async function* slackVisibleChatSdkStream(
   stream: AsyncIterable<ChatSDKStreamChunk>,
-  taskDisplayMode: SlackStreamTaskDisplayMode,
-  answerStream: AnswerStreamProgress
+  taskDisplayMode: SlackStreamTaskDisplayMode
 ): AsyncIterable<ChatSDKStreamChunk> {
   for await (const chunk of stream) {
     if (taskDisplayMode === 'none' && chunk.type !== 'markdown_text') continue
-    answerStream.started = true
     yield chunk
   }
 }
@@ -4352,10 +4375,23 @@ function slackSafeChatSdkChunk(chunk: ChatSDKStreamChunk): ChatSDKStreamChunk {
   if (chunk.type !== 'task_update') return chunk
   const { output: _output, details, ...safeChunk } = chunk
   void _output
+  const safeTitle = stripSlackTaskMentions(safeChunk.title, false) || safeChunk.title
+  const sanitizedDetails = details
+    ? stripSlackTaskMentions(details, safeTitle === 'Thinking')
+    : undefined
   return {
     ...safeChunk,
-    ...(details ? { details: truncateSlackTaskField(details) } : {})
+    title: safeTitle,
+    ...(sanitizedDetails ? { details: truncateSlackTaskField(sanitizedDetails) } : {})
   }
+}
+
+function stripSlackTaskMentions(value: string, stripBareHandles: boolean): string {
+  let out = value.replace(/<[@!#][^>]*>/g, '')
+  if (stripBareHandles) {
+    out = out.replace(/(^|[^A-Za-z0-9])@(?=[A-Za-z0-9_.-])/g, '$1')
+  }
+  return out.replace(/[ \t]{2,}/g, ' ').trim()
 }
 
 function truncateSlackTaskField(value: string): string {
@@ -5002,10 +5038,12 @@ function slackFileAttachment(
   teamId: string
 ): Attachment {
   const url = stringField(file.url_private_download) || stringField(file.url_private)
+  const fileId = stringField(file.id)
   const mimeType = stringField(file.mimetype)
   const fetchMetadata: Record<string, string> = {}
   if (url) fetchMetadata.url = url
   if (teamId) fetchMetadata.teamId = teamId
+  if (fileId) fetchMetadata.fileId = fileId
   return {
     fetchData: url ? () => fetchSlackFile(options, url) : undefined,
     fetchMetadata: Object.keys(fetchMetadata).length > 0 ? fetchMetadata : undefined,
@@ -5218,15 +5256,9 @@ async function* restoreAssistantStatusAfterSteering(
   stream: AsyncIterable<SlackbotV2RendererSource>,
   tracker: AssistantStatusTracker,
   options: SlackbotV2Options,
-  trace?: SlackbotV2Trace,
-  /** Absent when the answer is posted only after the stream ends. */
-  answerStream?: AnswerStreamProgress
+  trace?: SlackbotV2Trace
 ): AsyncIterable<SlackbotV2RendererSource> {
   for await (const event of stream) {
-    if (sessionEventKind(event) === SESSION_PROGRESS_UPDATE_EVENT) {
-      await postProgressUpdate(thread, event, tracker, options, trace, answerStream)
-      continue
-    }
     const steeringEvent = steeringEventKind(event)
     if (steeringEvent) {
       traceLog(
@@ -5256,59 +5288,6 @@ function sessionEventKind(event: SlackbotV2RendererSource): unknown {
   return 'eventKind' in event ? event.eventKind : 'event' in event ? event.event : ''
 }
 
-/**
- * Posts an api-rs progress update as its own thread message. Render recovery
- * replays the whole execution, so each durable event is handled at most once,
- * and updates that are already stale when replayed are dropped.
- */
-async function postProgressUpdate(
-  thread: Thread,
-  event: SlackbotV2RendererSource,
-  tracker: AssistantStatusTracker,
-  options: SlackbotV2Options,
-  trace?: SlackbotV2Trace,
-  /** Absent when the answer is posted only after the stream ends. */
-  answerStream?: AnswerStreamProgress
-): Promise<void> {
-  const data = 'data' in event ? event.data : undefined
-  const eventId = 'eventId' in event ? event.eventId : undefined
-  if (!isJsonObject(data) || typeof eventId !== 'number' || !options.state) return
-  const text = stringValue(data.text)
-  if (!text) return
-  const fields = { event_id: eventId }
-  try {
-    // Claim before deciding to skip so a replay cannot post an update the
-    // original render deliberately skipped.
-    const claimed = await options.state.setIfNotExists(
-      `slackbotv2:progress:${thread.id}:${eventId}`,
-      true,
-      PROGRESS_UPDATE_DEDUPE_TTL_MS
-    )
-    if (!claimed) {
-      traceLog(options, 'slackbotv2_progress_update_duplicate_skipped', trace, fields)
-      return
-    }
-    // A message posted now would land below the answer, which is already
-    // streaming into an earlier message.
-    if (answerStream?.started) {
-      traceLog(options, 'slackbotv2_progress_update_skipped_answer_streaming', trace, fields)
-      return
-    }
-    const createdAtMs = typeof data.created_at_ms === 'number' ? data.created_at_ms : undefined
-    if (createdAtMs !== undefined && Date.now() - createdAtMs > PROGRESS_UPDATE_MAX_AGE_MS) {
-      traceLog(options, 'slackbotv2_progress_update_skipped_stale', trace, fields)
-      return
-    }
-    await withSlackApiTimeout(options, 'post progress update', () => thread.post({ markdown: text }))
-    traceLog(options, 'slackbotv2_progress_update_posted', trace, fields)
-  } catch (error) {
-    traceWarn(options, 'slackbotv2_progress_update_failed', trace, { ...fields, error: errorMessage(error) })
-    return
-  }
-  // Slack clears the assistant status when the app replies in the thread.
-  await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
-}
-
 function rendererOptions(
   thread: Thread,
   options: SlackbotV2Options,
@@ -5322,6 +5301,7 @@ function rendererOptions(
     logInfo: rendererLogInfo(options, capture),
     // A Slack stop ends the reply without an interruption notice.
     silentInterrupt: true,
+    ...(options.activitySummaryStatusEnabled ? { summarizedTasks: true } : {}),
     async onRendererEvent(event: RendererEvent) {
       await mapper?.onRendererEvent?.(event)
       if (event.type === 'renderer.title.update') {

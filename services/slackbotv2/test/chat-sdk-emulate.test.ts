@@ -28,6 +28,7 @@ import {
 } from '../src/index'
 import { clearRequesterIdentityCacheForTests, NON_SLACK_FILE_URL_ERROR } from '../src/session-api'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
+import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
 import type { ProactivityRules } from '../src/proactivity-rules'
 import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
 import { buildProactiveMuteBlock, modelDisplayName } from '../src/response-context'
@@ -1011,7 +1012,7 @@ describe('slackbotv2', () => {
           apiKey: 'test-key', model: 'classifier',
           fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => Response.json({ answers: [
             { name: 'selection_request', probability: 0.99, type: 'predicate' },
-            { name: 'model', choice: String(init?.body).includes('use Sol') ? 'gpt-6.1-sol' : 'private/atlas-full', type: 'choice' }
+            { name: 'model', choice: String(init?.body).includes('use Sol') ? 'gpt-6.2-sol' : 'private/atlas-full', type: 'choice' }
           ] })) as unknown as typeof fetch
         })
       })
@@ -1034,7 +1035,7 @@ describe('slackbotv2', () => {
       const reset = await sendMessage(`<@${BOT_USER_ID}> use Sol again`, { threadTs: parent.ts })
       await reset.finished()
       const resetLine = JSON.parse(codexApi.executes[3]!.body.input_lines.at(-1)!)
-      expect(resetLine.model).toBe('gpt-6.1-sol')
+      expect(resetLine.model).toBe('gpt-6.2-sol')
       // Slack clears the provider; the harness resolves the default route.
       expect(resetLine.provider).toBeUndefined()
       const invalid = await sendMessage(`<@${BOT_USER_ID}> --provider openrouter --model atlas use this`, { threadTs: parent.ts })
@@ -1151,21 +1152,22 @@ describe('slackbotv2', () => {
       return mention
     }
 
-    const nanocodexRoot = await sendMention('--nanocodex --subagents start with the native harness')
-    await sendMention('keep thinking without another flag', nanocodexRoot.ts)
+    const codexRoot = await sendMention('--codex --subagents start with the native harness')
+    await sendMention('keep thinking without another flag', codexRoot.ts)
     const defaultRoot = await sendMention('use the configured default model')
 
     expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([
-      'nanocodex',
-      'nanocodex',
-      'claudecode'
+      'codex',
+      'codex',
+      undefined
     ])
+    expect(codexApi.creates[2]!.body.default_harness_type).toBe('claudecode')
     expect(codexApi.creates[0]!.body.on_harness_conflict).toBe('restart')
     expect(codexApi.creates[2]!.body.on_harness_conflict).toBeUndefined()
     // The explicit flag bypasses the deployed LLM strategy. Only the two
     // unflagged messages consult it.
     expect(strategyRequestCount).toBe(2)
-    expect(JSON.stringify(codexApi.executes[0]!.body)).not.toContain('--nanocodex')
+    expect(JSON.stringify(codexApi.executes[0]!.body)).not.toContain('--codex')
     expect(JSON.stringify(codexApi.executes[0]!.body)).toContain('--subagents')
     expect(JSON.stringify(codexApi.executes[0]!.body)).toContain(
       'start with the native harness'
@@ -1175,7 +1177,7 @@ describe('slackbotv2', () => {
     ) as Record<string, unknown>
     expect(followUpInput.model).toBeUndefined()
     expect(followUpInput.provider).toBeUndefined()
-    // Nanocodex supports Max on its default GPT-5.6 Sol model.
+    // Codex supports Max on its default GPT-5.6 Sol model.
     expect(followUpInput.reasoning).toBe('max')
     const defaultInput = JSON.parse(
       codexApi.executes[2]!.body.input_lines.at(-1)!
@@ -1184,13 +1186,13 @@ describe('slackbotv2', () => {
     // forwarded; the harness applies it to this turn only.
     expect(defaultInput.reasoning).toBe('max')
 
-    const nanocodexState = await sharedState.get<Record<string, unknown>>(
-      `thread-state:${threadKey(nanocodexRoot.ts)}`
+    const codexState = await sharedState.get<Record<string, unknown>>(
+      `thread-state:${threadKey(codexRoot.ts)}`
     )
     const defaultState = await sharedState.get<Record<string, unknown>>(
       `thread-state:${threadKey(defaultRoot.ts)}`
     )
-    expect(nanocodexState?.harnessType).toBe('nanocodex')
+    expect(codexState?.harnessType).toBe('codex')
     expect(defaultState?.harnessType).toBeUndefined()
   })
 
@@ -1342,6 +1344,31 @@ describe('slackbotv2', () => {
     expect(input.provider).toBeUndefined()
   })
 
+  it('prefers the model and reasoning reported by execute in the response footer', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
+    codexApi.queueCreateResponse({
+      harness_switched: false,
+      harness_type: 'nanocode'
+    })
+    codexApi.queueExecuteResponse({
+      model: 'claude-opus-4-6',
+      reasoning: 'medium'
+    })
+
+    const parent = await postUserMessage('Channel default bot model context.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> hello`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+
+    const footer = stopStreamBlocksText(slackApi.calls)
+    expect(footer).toContain(modelDisplayName('claude-opus-4-6'))
+    expect(footer).toContain('Nanocode')
+    expect(footer).toContain('Medium')
+    expect(footer).not.toContain(modelDisplayName('gpt-5.4'))
+  })
+
   it('keeps the sticky model when a persona-pinned model is rejected', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
@@ -1391,16 +1418,118 @@ describe('slackbotv2', () => {
     expect(mention.response.status).toBe(200)
     await mention.finished()
 
-    // No explicit flags, but the channel default selects the harness and rides
-    // the model/reasoning onto the input line (unlike the deployment/baked
-    // default) and is recorded in execution metadata.
-    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['claudecode'])
+    // No explicit flags: the channel default rides default_harness_type
+    // (not an explicit override) and carries model/reasoning onto the input
+    // line and execution metadata.
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([undefined])
+    expect(codexApi.creates.map(create => create.body.default_harness_type)).toEqual(['claudecode'])
     expect(codexApi.executes).toHaveLength(1)
     const executeBody = codexApi.executes[0]!.body
     const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
     expect(inputLine.model).toBe('claude-opus-4-8')
     expect(inputLine.reasoning).toBeUndefined()
     expect(executeBody.metadata.model).toBe('claude-opus-4-8')
+  })
+
+  it('activates nanocode in a channel with default persona, harness, model, and provider', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      enabledHarnesses: ['codex', 'nanocode'],
+      channelDefaults: {
+        [CHANNEL_ID]: {
+          personaId: 'invest',
+          harnessType: 'claudecode',
+          model: 'claude-opus-5-5',
+          provider: 'amazon-bedrock',
+          reasoning: 'high'
+        }
+      }
+    })
+
+    const parent = await postUserMessage('Channel defaults thread context.')
+    const runMention = async (text: string) => {
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+    }
+
+    await runMention('--nanocode investigate this')
+    await runMention('follow up without flags')
+
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([
+      'nanocode',
+      'nanocode'
+    ])
+    expect(codexApi.creates.map(create => create.body.on_harness_conflict)).toEqual([
+      'restart',
+      'restart'
+    ])
+    expect(codexApi.executes).toHaveLength(2)
+    for (const execute of codexApi.executes) {
+      const inputLine = JSON.parse(execute.body.input_lines.at(-1)!) as Record<string, unknown>
+      expect(inputLine.model).toBeUndefined()
+      expect(inputLine.provider).toBeUndefined()
+      expect(execute.body.metadata.harness_type).toBe('nanocode')
+    }
+  })
+
+  it('keeps nanocode active when paired with a Claude model even if claudecode is disabled', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      enabledHarnesses: ['codex', 'nanocode'],
+      channelDefaults: {
+        [CHANNEL_ID]: { personaId: 'invest', harnessType: 'codex', model: 'gpt-5.4' }
+      }
+    })
+
+    const parent = await postUserMessage('Nanocode with model thread context.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model opus check this`, {
+      threadTs: parent.ts
+    })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['nanocode'])
+    const executeBody = codexApi.executes[0]!.body
+    const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
+    expect(inputLine.model).toBe('claude-opus-5-5')
+    expect(executeBody.metadata.harness_type).toBe('nanocode')
+  })
+
+  it('omits harness_type on plain messages and explicit --persona overrides so persona defaults apply', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      channelDefaults: { [CHANNEL_ID]: { harnessType: 'codex', personaId: 'default-p' } }
+    })
+
+    const parent = await postUserMessage('Context for persona thread.')
+    const runMention = async (text: string) => {
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+    }
+
+    // Both Turn 1 (--persona) and Turn 2 (plain reply) omit harness_type and
+    // send channelDefault.harnessType as default_harness_type, so the persona's
+    // harness applies on Turn 1 and is preserved (never restarted) on Turn 2.
+    await runMention('--persona=invest review this')
+    await runMention('follow up without flags')
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([undefined, undefined])
+    expect(codexApi.creates.map(create => create.body.default_harness_type)).toEqual([
+      'codex',
+      'codex'
+    ])
+    expect(codexApi.creates.map(create => create.body.on_harness_conflict)).toEqual([
+      undefined,
+      undefined
+    ])
+    expect(codexApi.creates[0]!.body.persona_id).toBe('invest')
   })
 
   it('materializes Slack event files on root mentions without fetching thread replies', async () => {
@@ -3612,7 +3741,7 @@ describe('slackbotv2', () => {
     expect(text).not.toContain(summary)
   })
 
-  it('uses session activity summaries as assistant status instead of visible text', async () => {
+  it('updates a single compact task block with session activity summaries instead of raw reasoning or tool calls', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false
 
@@ -3629,7 +3758,20 @@ describe('slackbotv2', () => {
     const key = threadKey(parent.ts)
     const summary =
       "I'm checking the benchmark page and related logs so I can explain the chart shape."
+    const secondSummary = "I'm comparing the benchmark results"
     const clippedSummary = `${summary.slice(0, 47).trimEnd()}...`
+    codexApi.emitOutputLine(
+      key,
+      JSON.stringify({
+        method: 'item/reasoning/textDelta',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          itemId: 'reasoning-1',
+          delta: 'Comparing <@U12345> <!here> @channel benchmark chart against the latest logs.'
+        }
+      })
+    )
     codexApi.emitSessionEvent(key, 'session.activity_summary', {
       execution_id: 'exe-activity-summary-status',
       summary
@@ -3646,6 +3788,10 @@ describe('slackbotv2', () => {
         }
       })
     )
+    codexApi.emitSessionEvent(key, 'session.activity_summary', {
+      execution_id: 'exe-activity-summary-status',
+      summary: secondSummary
+    })
     codexApi.emitOutputLine(
       key,
       JSON.stringify({
@@ -3659,6 +3805,7 @@ describe('slackbotv2', () => {
     expect(statusCalls.map(call => stringField(call.body.status))).toEqual([
       'Thinking...',
       clippedSummary,
+      secondSummary,
       ''
     ])
     expect(Array.from(clippedSummary)).toHaveLength(50)
@@ -3672,13 +3819,20 @@ describe('slackbotv2', () => {
     )
     const transcripts = slackStreamTranscripts(slackApi.calls)
     expect(transcripts).toHaveLength(1)
-    expect(transcripts[0]!.start.body.task_display_mode).toBeUndefined()
-    expect(transcripts[0]!.chunks.every(chunk => chunk.type === 'markdown_text')).toBe(true)
+    expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
+    const taskChunks = transcripts[0]!.chunks.filter(chunk => chunk.type === 'task_update')
+    expect(taskChunks.length).toBeGreaterThan(0)
+    // All summaries update the same single task card in place with no details dump.
+    expect(new Set(taskChunks.map(chunk => chunk.id))).toEqual(new Set(['thinking']))
+    expect(taskChunks.every(chunk => !chunk.details)).toBe(true)
+    expect(taskChunks.some(chunk => chunk.title === secondSummary)).toBe(true)
+    expect(taskChunks.some(chunk => String(chunk.title ?? '').includes('Command execution'))).toBe(
+      false
+    )
     const text = await threadText(parent.ts)
     expect(text).toContain('Done with status.')
-    expect(text).not.toContain(summary)
     expect(text).not.toContain('Command execution')
-    expect(text).not.toContain('Thinking')
+    expect(text).not.toContain('benchmark chart')
   })
 
   it('posts only the terminal answer when unphased agent messages surround tool calls', async () => {
@@ -3798,15 +3952,14 @@ describe('slackbotv2', () => {
     expect(await threadText(parent.ts)).toContain('Deploy is fine.')
   })
 
-  it('posts progress updates as separate thread messages once, even when recovery replays them', async () => {
-    const sharedState = createMemoryState()
-    await sharedState.connect()
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true, state: sharedState })
+  it('does not post session progress updates as standalone thread messages', async () => {
+    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false
 
     const parent = await postUserMessage('Context before a long task.')
-    const mentionText = `<@${BOT_USER_ID}> audit every service`
-    const mention = await sendMessage(mentionText, { threadTs: parent.ts })
+    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
+      threadTs: parent.ts
+    })
     expect(mention.response.status).toBe(200)
     await waitFor(() => codexApi.streamCount === 1)
 
@@ -3815,100 +3968,18 @@ describe('slackbotv2', () => {
     const progress = 'I audited billing and found two stale configs; now checking the search service.'
     codexApi.emitSessionEvent(key, 'session.activity_summary', { summary })
     codexApi.emitSessionEvent(key, 'session.progress_update', { elapsed_secs: 120, text: progress })
-    await waitFor(async () => (await threadTexts(parent.ts)).includes(progress))
     codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Audit complete.' }))
     await mention.finished()
 
     const texts = await threadTexts(parent.ts)
-    expect(texts.filter(text => text === progress)).toHaveLength(1)
-    expect(texts.indexOf(progress)).toBeLessThan(
-      texts.findIndex(text => text.includes('Audit complete.'))
-    )
-    // Posting in the thread clears Slack's assistant status, so it is restored.
-    const statuses = slackApi.calls
-      .filter(call => call.method === 'assistant.threads.setStatus')
-      .map(call => stringField(call.body.status))
-    expect(statuses).toEqual(['Thinking...', summary, summary, ''])
-
-    // A recovery render replays the execution from its start.
-    const stopStreams = () => slackApi.calls.filter(call => call.method === 'chat.stopStream').length
-    const stopStreamsBeforeRecovery = stopStreams()
-    await sharedState.set(`thread-state:${key}`, {
-      activeExecution: true,
-      renderObligation: {
-        afterEventId: 0,
-        executionId: 'exe-progress-replay',
-        message: apiMessageFromSlackEvent({
-          isMention: true,
-          text: mentionText,
-          threadId: key,
-          ts: mention.ts
-        })
-      }
-    })
-    await sharedState.appendToList('slackbotv2:render:index', key)
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true, state: sharedState })
-    await waitFor(() => stopStreams() > stopStreamsBeforeRecovery, 2000)
-
-    expect((await threadTexts(parent.ts)).filter(text => text === progress)).toHaveLength(1)
-  })
-
-  it('skips a progress update once the answer is already streaming', async () => {
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
-    codexApi.autoRespond = false
-
-    const parent = await postUserMessage('Context before a streaming answer.')
-    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
-      threadTs: parent.ts
-    })
-    expect(mention.response.status).toBe(200)
-    await waitFor(() => codexApi.streamCount === 1)
-
-    const key = threadKey(parent.ts)
-    // Complete lines, long enough to flush the Slack SDK's stream buffer.
-    const answer = `Audit started streaming.\n\n${'x'.repeat(300)}\n\n`
-    const lines = sampleCodexOutputLines(answer)
-    const turnCompleted = lines.pop()!
-    const answerDelta = lines.at(-1)!
-    codexApi.emitOutputLines(key, lines)
-    // Buffered answer text flushes on the first event after the pre-stream grace.
-    await new Promise(resolve => setTimeout(resolve, 600))
-    codexApi.emitOutputLine(key, answerDelta.replace(answer, ' Still going.'))
-    await waitFor(() => slackApi.calls.some(call => call.method === 'chat.startStream'))
-    const progress = 'I audited billing; now checking the search service.'
-    codexApi.emitSessionEvent(key, 'session.progress_update', { elapsed_secs: 120, text: progress })
-    codexApi.emitOutputLine(key, turnCompleted)
-    await mention.finished()
-
-    const texts = await threadTexts(parent.ts)
-    expect(texts.some(text => text.includes('Audit started streaming.'))).toBe(true)
     expect(texts).not.toContain(progress)
-  })
-
-  it('drops progress updates that are already stale when rendered', async () => {
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
-    codexApi.autoRespond = false
-
-    const parent = await postUserMessage('Context before a long-running task.')
-    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
-      threadTs: parent.ts
-    })
-    expect(mention.response.status).toBe(200)
-    await waitFor(() => codexApi.streamCount === 1)
-
-    const key = threadKey(parent.ts)
-    const stale = 'I am starting with the billing service.'
-    const current = 'I audited billing; now checking the search service.'
-    codexApi.emitSessionEvent(key, 'session.progress_update', {
-      created_at_ms: Date.now() - 10 * 60 * 1000,
-      text: stale
-    })
-    codexApi.emitSessionEvent(key, 'session.progress_update', { created_at_ms: Date.now(), text: current })
-    await waitFor(async () => (await threadTexts(parent.ts)).includes(current))
-    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Audit complete.' }))
-    await mention.finished()
-
-    expect(await threadTexts(parent.ts)).not.toContain(stale)
+    expect(texts.some(text => text.includes('Audit complete.'))).toBe(true)
+    const transcripts = slackStreamTranscripts(slackApi.calls)
+    expect(transcripts).toHaveLength(1)
+    expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
+    expect(
+      transcripts[0]!.chunks.some(chunk => chunk.type === 'task_update' && chunk.title === summary)
+    ).toBe(true)
   })
 
   it('restores the default status after a steering message when no summary was published', async () => {
@@ -5572,7 +5643,8 @@ describe('proactive replies', () => {
 
       expect(await threadText(threadTs)).not.toContain('incompatible')
       expect(codexApi.executes).toHaveLength(2)
-      expect(codexApi.creates.at(-1)!.body.harness_type).toBe('codex')
+      expect(codexApi.creates.at(-1)!.body.harness_type).toBeUndefined()
+      expect(codexApi.creates.at(-1)!.body.default_harness_type).toBe('codex')
       expect(sessionMessageTexts(codexApi.appends.flatMap(append => append.body.messages)).join('\n'))
         .toContain('work here?')
     } finally {
@@ -6270,7 +6342,7 @@ describe('generative UI cards', () => {
     expect(hasLog(logs, 'slackbotv2_generative_ui_card_rejected')).toBe(false)
   })
 
-  it('posts a rejected spec as a code block, logs the issues and counts the failure', async () => {
+  it('drops a rejected spec without posting it, logs the issues and counts the failure', async () => {
     bot = createTestBot({ generativeUi: { enabled: true }, logger: captureLogger(capturedLogs) })
     const { parentTs, logs } = await runFinalAnswer('two tables please', answerWithBlock(TWO_TABLES_SPEC))
 
@@ -6278,12 +6350,9 @@ describe('generative UI cards', () => {
     expect(markdown).toContain(PROSE_BEFORE)
     expect(markdown).not.toContain('GENUI_INVALID')
     expect(cardMessages(await threadMessages(parentTs))).toHaveLength(0)
-    const fallbackPosts = slackApi.calls.filter(call => call.method === 'chat.postMessage')
-    expect(fallbackPosts).toHaveLength(1)
-    const posted = stringField(fallbackPosts[0]!.body.markdown_text)
-    expect(posted).toStartWith('```json\n')
-    expect(posted).toContain('GENUI_INVALID')
-    expect(posted).toEndWith('\n```')
+    expect(slackApi.calls.filter(call => call.method === 'chat.postMessage')).toHaveLength(0)
+    const texts = await threadTexts(parentTs)
+    expect(texts.some(text => text.includes('GENUI_INVALID'))).toBe(false)
     expect(metricValue('invalid_spec')).toBe(1)
     expect(metricValue('rendered')).toBe(0)
     const rejected = logData(logs, 'slackbotv2_generative_ui_card_rejected')
@@ -6367,7 +6436,7 @@ describe('generative UI cards', () => {
     expect(metricValue('rendered')).toBe(1)
   })
 
-  it('keeps a card-only answer as code when Slack rejects the card in the fallback', async () => {
+  it('posts a short note for a card-only answer when Slack rejects the card in the fallback', async () => {
     bot = createTestBot({ generativeUi: { enabled: true }, logger: captureLogger(capturedLogs) })
     const block = `\`\`\`json-render\n${JSON.stringify(CARD_SPEC)}\n\`\`\``
     // A diverging draft sends the card-only answer through the fallback, whose
@@ -6378,11 +6447,9 @@ describe('generative UI cards', () => {
     expect(hasLog(logs, 'slackbotv2_render_fallback_complete')).toBe(true)
     expect(cardMessages(await threadMessages(parentTs))).toHaveLength(0)
     const updates = slackApi.calls.filter(call => call.method === 'chat.update')
-    // The rejected card edit, then the edit with the block as code.
+    // The rejected card edit, then the edit with the note; never the raw spec.
     expect(updates).toHaveLength(2)
-    const posted = stringField(updates[1]!.body.markdown_text)
-    expect(posted).toStartWith('```json\n')
-    expect(posted).toContain('GENUI_CARD_TITLE')
+    expect(stringField(updates[1]!.body.markdown_text)).toBe(GENERATIVE_UI_FAILED_NOTE)
     const texts = await threadTexts(parentTs)
     expect(texts.some(text => text.includes('GENUI_DRAFT'))).toBe(false)
     expect(metricValue('post_failed')).toBe(1)
@@ -6960,6 +7027,7 @@ type MockSessionApi = {
   /** Steering outcome the next user-message append reports, as api-rs does. */
   nextAppendSteering: Record<string, unknown> | null
   queueCreateResponse(body: Record<string, unknown>, status?: number): void
+  queueExecuteResponse(body: Record<string, unknown>): void
   reset(): void
   streamCount: number
   url: string
@@ -6969,6 +7037,7 @@ type MockSessionApi = {
 async function startMockCodexApi(): Promise<MockSessionApi> {
   const appends: MockSessionRequest<SlackbotV2AppendMessagesRequest>[] = []
   const createResponses: Array<{ body: Record<string, unknown>; status: number }> = []
+  const executeResponses: Array<Record<string, unknown>> = []
   const creates: MockSessionRequest<SlackbotV2CreateSessionRequest>[] = []
   const eventRequests: MockSessionEventRequest[] = []
   const events: MockSessionEvent[] = []
@@ -6995,6 +7064,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
       appends,
       createResponses,
       creates,
+      executeResponses,
       events,
       eventRequests,
       executes,
@@ -7053,6 +7123,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
     reset() {
       appends.length = 0
       createResponses.length = 0
+      executeResponses.length = 0
       creates.length = 0
       eventRequests.length = 0
       events.length = 0
@@ -7073,6 +7144,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
     },
     queueCreateResponse(body: Record<string, unknown>, status = 200) {
       createResponses.push({ body, status })
+    },
+    queueExecuteResponse(body: Record<string, unknown>) {
+      executeResponses.push(body)
     },
     url: `http://127.0.0.1:${port}`,
     workflowEvents,
@@ -7169,6 +7243,7 @@ async function handleMockCodexRequest(
     autoRespond: boolean
     createResponses: Array<{ body: Record<string, unknown>; status: number }>
     creates: MockSessionRequest<SlackbotV2CreateSessionRequest>[]
+    executeResponses: Array<Record<string, unknown>>
     events: MockSessionEvent[]
     eventRequests: MockSessionEventRequest[]
     executeHold: Promise<void> | null
@@ -7322,13 +7397,15 @@ async function handleMockCodexRequest(
     )
     return
   }
+  const queuedExecute = input.executeResponses.shift()
   await sendWebResponse(
     res,
     Response.json({
       ok: true,
       execution_id: executionId,
       thread_key: threadKey,
-      status: 'completed'
+      status: 'completed',
+      ...(queuedExecute ?? {})
     })
   )
 }

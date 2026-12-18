@@ -62,7 +62,7 @@ pub(crate) enum Outcome {
 
 /// How a Console OAuth provider refreshes: whether the refresh re-requests the
 /// granted scopes, and how the client authenticates. `providers.json` lists
-/// every provider in Console's `Oauth::Providers`, which a Console test checks.
+/// every provider the Console supports.
 #[derive(Clone, Copy, Deserialize)]
 struct Provider {
     refresh_scopes: bool,
@@ -365,6 +365,23 @@ mod tests {
                 .unwrap_err()
                 .reason(),
             "unknown_provider"
+        );
+    }
+
+    #[test]
+    fn public_client_refresh_omits_client_secret() {
+        let mut cred = credential(Some("custom"));
+        cred.resource = Some("https://api.example.test/mcp".into());
+        let form =
+            oauth_form(&cred, "refresh_token", vec![("refresh_token", "RT".into())]).unwrap();
+        assert_eq!(
+            form,
+            vec![
+                ("grant_type", "refresh_token".into()),
+                ("refresh_token", "RT".into()),
+                ("client_id", "cid".into()),
+                ("resource", "https://api.example.test/mcp".into()),
+            ]
         );
     }
 }

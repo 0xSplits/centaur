@@ -189,6 +189,28 @@ impl PgSessionStore {
             persona_id,
             metadata,
             proxy_labels,
+            None,
+            false,
+        )
+        .await
+    }
+
+    pub async fn create_or_get_session_with_as_of(
+        &self,
+        thread_key: &ThreadKey,
+        harness_type: &HarnessType,
+        persona_id: Option<&str>,
+        metadata: Value,
+        proxy_labels: BTreeMap<String, String>,
+        as_of: Option<&str>,
+    ) -> Result<Session, SessionStoreError> {
+        self.create_or_get_session_inner(
+            thread_key,
+            harness_type,
+            persona_id,
+            metadata,
+            proxy_labels,
+            as_of,
             false,
         )
         .await
@@ -211,11 +233,13 @@ impl PgSessionStore {
             persona_id,
             metadata,
             proxy_labels,
+            None,
             true,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_or_get_session_inner(
         &self,
         thread_key: &ThreadKey,
@@ -223,13 +247,14 @@ impl PgSessionStore {
         persona_id: Option<&str>,
         metadata: Value,
         proxy_labels: BTreeMap<String, String>,
+        as_of: Option<&str>,
         merge_metadata: bool,
     ) -> Result<Session, SessionStoreError> {
         let query = if merge_metadata {
             sqlx::query(
                 r#"
-                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels)
-                values ($1, $2, $3, $4, $5, $6)
+                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels, as_of)
+                values ($1, $2, $3, $4, $5, $6, $7)
                 on conflict (thread_key) do update
                 set metadata = sessions.metadata || excluded.metadata,
                     updated_at = now()
@@ -240,8 +265,8 @@ impl PgSessionStore {
         } else {
             sqlx::query(
                 r#"
-                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels)
-                values ($1, $2, $3, $4, $5, $6)
+                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels, as_of)
+                values ($1, $2, $3, $4, $5, $6, $7)
                 on conflict (thread_key) do nothing
                 "#,
             )
@@ -253,6 +278,7 @@ impl PgSessionStore {
             .bind(SessionStatus::Idle.as_ref())
             .bind(metadata)
             .bind(Json(proxy_labels.clone()))
+            .bind(as_of)
             .execute(&self.pool)
             .await?;
 
@@ -278,13 +304,20 @@ impl PgSessionStore {
                 requested: harness_type.as_ref().to_owned(),
             });
         }
+        if as_of.is_some() && session.as_of.as_deref() != as_of {
+            return Err(SessionStoreError::AsOfConflict {
+                thread_key: thread_key.as_str().to_owned(),
+                existing: session.as_of,
+                requested: as_of.map(ToOwned::to_owned),
+            });
+        }
         Ok(session)
     }
 
     pub async fn get_session(&self, thread_key: &ThreadKey) -> Result<Session, SessionStoreError> {
         let row = sqlx::query_as::<_, SessionRow>(
             r#"
-            select thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            select thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             from sessions
             where thread_key = $1
             "#,
@@ -1519,7 +1552,7 @@ impl PgSessionStore {
                 end,
                 updated_at = now()
             where thread_key = $1
-            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             "#,
         )
         .bind(thread_key.as_str())
@@ -1544,13 +1577,20 @@ impl PgSessionStore {
                 sandbox_repo_cache_enabled = $3,
                 sandbox_repo_cache_access = $4,
                 sandbox_observability_enabled = $5,
-                -- Keep the deprecated column populated during rolling upgrades
-                -- so older api-rs pods can read assignments made by this version.
-                sandbox_api_server_enabled = true,
                 sandbox_last_active_at = now(),
+                -- A legacy nanocodex session becomes Codex with its new sandbox
+                -- (see LEGACY_NANOCODEX_HARNESS). Both cases read the old row.
+                harness_type = case
+                    when harness_type = 'nanocodex' then 'codex'
+                    else harness_type
+                end,
+                harness_thread_id = case
+                    when harness_type = 'nanocodex' then null
+                    else harness_thread_id
+                end,
                 updated_at = now()
             where thread_key = $1
-            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             "#,
         )
         .bind(thread_key.as_str())
@@ -1697,7 +1737,7 @@ impl PgSessionStore {
                 status = $3,
                 updated_at = now()
             where thread_key = $1
-            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             "#,
         )
         .bind(thread_key.as_str())
@@ -1722,7 +1762,7 @@ impl PgSessionStore {
             update sessions
             set iron_control_principal = $2, updated_at = now()
             where thread_key = $1
-            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             "#,
         )
         .bind(thread_key.as_str())
@@ -1748,7 +1788,7 @@ impl PgSessionStore {
             set iron_control_principal = $2, updated_at = now()
             where thread_key = $1
               and (iron_control_principal is null or iron_control_principal = $2)
-            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             "#,
         )
         .bind(thread_key.as_str())
@@ -1929,7 +1969,7 @@ impl PgSessionStore {
             update sessions
             set harness_thread_id = $2, updated_at = now()
             where thread_key = $1
-            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
+            returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, as_of, sandbox_last_active_at, created_at, updated_at
             "#,
         )
         .bind(thread_key.as_str())
@@ -2046,6 +2086,12 @@ pub enum SessionStoreError {
         existing: String,
         requested: String,
     },
+    #[error("session {thread_key} has immutable as_of {existing:?}, requested {requested:?}")]
+    AsOfConflict {
+        thread_key: String,
+        existing: Option<String>,
+        requested: Option<String>,
+    },
     #[error("invalid persisted value: {0}")]
     InvalidPersistedValue(String),
     #[error("session execution not found for execution_id {execution_id}")]
@@ -2081,6 +2127,13 @@ pub enum SessionStoreError {
     Bm25IndexesPresent { indexes: Vec<String> },
 }
 
+/// Harness type of sessions created before the nanocodex harness was removed.
+/// Such rows are left in place: they load as Codex sessions with no harness
+/// thread or sandbox (Codex cannot resume a Nanocodex run, and the old sandbox
+/// runs the removed harness), and `update_sandbox_assignment` rewrites them to
+/// Codex once a new sandbox is assigned.
+const LEGACY_NANOCODEX_HARNESS: &str = "nanocodex";
+
 #[derive(Debug, FromRow)]
 struct SessionRow {
     thread_key: String,
@@ -2095,6 +2148,7 @@ struct SessionRow {
     status: String,
     iron_control_principal: Option<String>,
     proxy_labels: Json<BTreeMap<String, String>>,
+    as_of: Option<String>,
     sandbox_last_active_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
@@ -2103,7 +2157,16 @@ struct SessionRow {
 impl TryFrom<SessionRow> for Session {
     type Error = SessionStoreError;
 
-    fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
+    fn try_from(mut row: SessionRow) -> Result<Self, Self::Error> {
+        if row.harness_type == LEGACY_NANOCODEX_HARNESS {
+            row.harness_type = HarnessType::Codex.to_string();
+            row.harness_thread_id = None;
+            row.sandbox_id = None;
+            row.sandbox_repo_cache_enabled = None;
+            row.sandbox_repo_cache_access = None;
+            row.sandbox_observability_enabled = None;
+            row.sandbox_last_active_at = None;
+        }
         Ok(Self {
             thread_key: parse_persisted(row.thread_key)?,
             title: row.title,
@@ -2132,6 +2195,7 @@ impl TryFrom<SessionRow> for Session {
             status: parse_persisted(row.status)?,
             iron_control_principal: row.iron_control_principal,
             proxy_labels: row.proxy_labels.0,
+            as_of: row.as_of,
             sandbox_last_active_at: row.sandbox_last_active_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -2535,6 +2599,70 @@ mod tests {
         .expect("candidate should use backstop");
 
         assert_eq!(candidate.idle_timeout, Duration::from_secs(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_nanocodex_sessions_load_as_codex_until_reassigned() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let thread_key = ThreadKey::parse(format!("test:nanocodex-{}", Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        sqlx::query(
+            "update sessions set harness_type = 'nanocodex', harness_thread_id = 'nano-run', \
+             sandbox_id = 'sbx-nano', sandbox_repo_cache_enabled = true, \
+             sandbox_observability_enabled = false, sandbox_last_active_at = now() \
+             where thread_key = $1",
+        )
+        .bind(thread_key.as_str())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Reads hide the Nanocodex thread and sandbox without rewriting the row.
+        let legacy = store.get_session(&thread_key).await.unwrap();
+        assert_eq!(legacy.harness_type, HarnessType::Codex);
+        assert_eq!(legacy.harness_thread_id, None);
+        assert_eq!(legacy.sandbox_id, None);
+        assert_eq!(legacy.sandbox_capabilities, None);
+        let stored: (String, Option<String>) = sqlx::query_as(
+            "select harness_type, harness_thread_id from sessions where thread_key = $1",
+        )
+        .bind(thread_key.as_str())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            ("nanocodex".to_owned(), Some("nano-run".to_owned()))
+        );
+
+        // A new sandbox makes it a Codex session whose new thread id sticks.
+        let capabilities = centaur_session_core::SandboxCapabilities {
+            repo_cache: Default::default(),
+            observability_enabled: false,
+        };
+        let assigned = store
+            .update_sandbox_assignment(&thread_key, "sbx-codex", &capabilities)
+            .await
+            .unwrap();
+        assert_eq!(assigned.sandbox_id.as_deref(), Some("sbx-codex"));
+        assert_eq!(assigned.harness_thread_id, None);
+        let resumed = store
+            .update_harness_thread_id(&thread_key, Some("codex-thread"))
+            .await
+            .unwrap();
+        assert_eq!(resumed.harness_type, HarnessType::Codex);
+        assert_eq!(resumed.harness_thread_id.as_deref(), Some("codex-thread"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

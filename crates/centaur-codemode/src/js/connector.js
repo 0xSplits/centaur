@@ -3,8 +3,10 @@
 (() => {
   const { host, toBytes, sleep, context } = globalThis.__common;
   const env = Object.freeze({ ...globalThis.__env });
+  const asOf = typeof globalThis.__as_of === "string" ? globalThis.__as_of : null;
   delete globalThis.__common;
   delete globalThis.__env;
+  delete globalThis.__as_of;
 
   class Response {
     #body;
@@ -74,6 +76,26 @@
       const ok = raw.status >= 200 && raw.status < 300;
       return Object.freeze({ ...raw, ok, headers: JSON.parse(raw.headers) });
     },
+    pdfInfo: async (path) => JSON.parse(await host.filesPdfInfo(String(path))),
+    pdfText: async (path, options = {}) => {
+      const opts = options ?? {};
+      const pageArg = (name, value) => {
+        if (value === undefined || value === null) return null;
+        if (typeof value !== "number") throw new TypeError(`${name} must be a number`);
+        return value;
+      };
+      if (opts.layout !== undefined && opts.layout !== null && typeof opts.layout !== "boolean") {
+        throw new TypeError("layout must be a boolean");
+      }
+      return JSON.parse(
+        await host.filesPdfText(
+          String(path),
+          pageArg("first_page", opts.first_page),
+          pageArg("last_page", opts.last_page),
+          opts.layout === true,
+        ),
+      );
+    },
   });
 
   const base64 = Object.freeze({
@@ -87,6 +109,7 @@
     websocket,
     env,
     context,
+    asOf,
     sleep,
     base64,
     files,

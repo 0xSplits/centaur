@@ -1,13 +1,11 @@
 //! Scheduled-task runs against a Postgres database holding Console's schema.
 //!
-//! Set `CONSOLE_DB_TEST_DATABASE_URL` to a database prepared with Console's
-//! `bin/rails db:prepare`. A scheduler pass claims every due task in the
+//! Set `CONSOLE_DB_TEST_DATABASE_URL` to a database migrated with
+//! `cargo run -p centaur-console-db --example migrate -- <url>`. A scheduler pass claims every due task in the
 //! database, so these tests run one at a time and start from an empty
 //! `scheduled_tasks` table.
 
 use std::{
-    env,
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -21,10 +19,9 @@ use centaur_console_db::{
 };
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::{
-    PgPool, Row,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+
+mod common;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -47,28 +44,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Option<Self> {
-        let Ok(url) = env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
-            assert!(
-                env::var_os("CI").is_none(),
-                "CONSOLE_DB_TEST_DATABASE_URL must be set in CI"
-            );
-            eprintln!(
-                "skipping: set CONSOLE_DB_TEST_DATABASE_URL to a database with Console's schema"
-            );
-            return None;
-        };
+        let admin_pool = common::database().await?;
         let serial = SERIAL.lock().await;
-        let options = PgConnectOptions::from_str(&url)
-            .unwrap()
+        let options = (*admin_pool.connect_options())
+            .clone()
             .options([("default_transaction_read_only", "on")]);
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options)
-            .await
-            .unwrap();
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
             .await
             .unwrap();
         sqlx::query("DELETE FROM scheduled_tasks")
@@ -424,7 +407,7 @@ async fn a_task_that_cannot_deliver_advances_without_blocking_others() {
     let request = starter
         .requests()
         .into_iter()
-        .find(|request| request.task_id == channel_task)
+        .find(|request| request.input["scheduled_task_id"] == json!(oid("tsk", channel_task)))
         .unwrap();
     assert_eq!(request.input["principal"], json!(foreign_id));
     assert_eq!(request.input["channel"], json!(channel));
@@ -666,4 +649,120 @@ async fn an_author_without_a_principal_cannot_run() {
     };
     assert!(error.message.contains("no Console principal"), "{error:?}");
     assert!(starter.requests().is_empty());
+}
+
+#[tokio::test]
+async fn runs_a_task_with_its_model_and_reasoning_level() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let task = fixture.task(Owner::Author, &channel, None, None).await;
+    sqlx::query(
+        "UPDATE scheduled_tasks SET harness = $2, model = $3, reasoning = $4 WHERE id = $1",
+    )
+    .bind(task)
+    .bind("omp")
+    .bind("openai/gpt-5.2")
+    .bind("high")
+    .execute(&fixture.admin_pool)
+    .await
+    .unwrap();
+    let starter = Starter::ok();
+
+    let run = scheduled_tasks::run_now(
+        &fixture.pool,
+        task,
+        None,
+        at("2026-08-19T12:05:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(run, ManualRun::Started { .. }));
+    let input = &starter.requests()[0].input;
+    assert_eq!(input["harness"], "omp");
+    assert_eq!(input["model"], "openai/gpt-5.2");
+    assert_eq!(input["reasoning"], "high");
+}
+
+#[tokio::test]
+async fn task_writes_validate_and_clear_model_and_reasoning_level() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    // Provisioning the author's principal after a write needs a writable pool.
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+    let draft = |harness: &str, model: &str, reasoning: &str| TaskDraft {
+        name: Some(format!("Task {}", fixture.unique)),
+        prompt: Some("Summarize open incidents.".to_owned()),
+        delivery_channel: Some(Some(channel.clone())),
+        harness: Some(Some(harness.to_owned())),
+        model: Some(Some(model.to_owned())),
+        reasoning: Some(Some(reasoning.to_owned())),
+        ..TaskDraft::default()
+    };
+
+    let invalid = create_task(pool, owner, draft("unknown", "gpt 5", "extreme"))
+        .await
+        .unwrap();
+    assert!(invalid.task.is_none());
+    let attributes: Vec<&str> = invalid.errors.entries().map(|(name, _)| name).collect();
+    assert_eq!(attributes, ["harness", "model", "reasoning"]);
+
+    // Stored trimmed, with harness and reasoning level lowercased.
+    let created = create_task(pool, owner, draft(" OMP ", " openai/gpt-5.2 ", "HIGH"))
+        .await
+        .unwrap()
+        .task
+        .expect("valid task");
+    assert_eq!(created.harness.as_deref(), Some("omp"));
+    assert_eq!(created.model.as_deref(), Some("openai/gpt-5.2"));
+    assert_eq!(created.reasoning.as_deref(), Some("high"));
+
+    // An absent field keeps its value; null clears it.
+    let cleared_model = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            model: Some(None),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("updated task");
+    assert_eq!(cleared_model.harness.as_deref(), Some("omp"));
+    assert_eq!(cleared_model.model, None);
+    assert_eq!(cleared_model.reasoning.as_deref(), Some("high"));
+
+    // A blank value clears it too.
+    let cleared_rest = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            harness: Some(Some(" ".to_owned())),
+            reasoning: Some(Some("  ".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("updated task");
+    assert_eq!(cleared_rest.harness, None);
+    assert_eq!(cleared_rest.reasoning, None);
 }
