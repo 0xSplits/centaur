@@ -49,6 +49,7 @@ const USER_ID = "100000000000000001";
 const TRIGGER_BOT_ID = "400000000000000001";
 const GUILD_ID = "200000000000000001";
 const CHANNEL_ID = "300000000000000001";
+const OTHER_CHANNEL_ID = "300000000000000002";
 const PUBLIC_KEY = "a".repeat(64);
 
 let discordApi: FakeDiscordApi;
@@ -1342,6 +1343,69 @@ describe("discordbot", () => {
       thread: { id: allowedThreadId, parentId: CHANNEL_ID },
     });
     await waitForSettle(allowedThreadId, allowedBotMentionId);
+    expect(codexApi.executes).toHaveLength(1);
+  });
+
+  it("answers status and subscribed health mentions without starting a session", async () => {
+    bot = createTestBot({
+      channelAllowlist: [CHANNEL_ID],
+      statusChannelAllowlist: [CHANNEL_ID],
+      fetch: async (url, init) => {
+        if (String(url) === `${codexApi.url}/api/status`) {
+          return Response.json({ ok: true });
+        }
+        return fetch(url, init);
+      },
+    });
+    const threadId = discordApi.nextId();
+    discordApi.seedThreadChannel(threadId, CHANNEL_ID);
+    for (const [index, command] of ["status", "health?"].entries()) {
+      await dispatchMessage({
+        channelId: threadId,
+        content: `<@${APP_ID}> ${command}`,
+        mention: true,
+        thread: { id: threadId, parentId: CHANNEL_ID },
+      });
+      await waitFor(
+        () =>
+          discordApi
+            .messagesIn(threadId)
+            .filter((message) => message.content.includes("status** · api-rs"))
+            .length === index + 1,
+      );
+    }
+    expect(codexApi.creates).toHaveLength(0);
+    expect(codexApi.executes).toHaveLength(0);
+  });
+
+  it("enforces the channel policy before the status opt-in", async () => {
+    bot = createTestBot({
+      channelAllowlist: [CHANNEL_ID],
+      statusChannelAllowlist: [OTHER_CHANNEL_ID],
+    });
+
+    // A mention in a channel off the allowlist is dropped before any mutation.
+    await dispatchMessage({
+      channelId: OTHER_CHANNEL_ID,
+      content: `<@${APP_ID}> status`,
+      mention: true,
+    });
+    await sleep(50);
+    expect(
+      discordApi.calls.some((call) => call.path.endsWith("/threads")),
+    ).toBe(false);
+    expect(codexApi.creates).toHaveLength(0);
+
+    // A mention inside a thread is checked against the thread's parent.
+    const threadId = discordApi.nextId();
+    discordApi.seedThreadChannel(threadId, CHANNEL_ID);
+    const mentionId = await dispatchMessage({
+      channelId: threadId,
+      content: `<@${APP_ID}> status`,
+      mention: true,
+      thread: { id: threadId, parentId: CHANNEL_ID },
+    });
+    await waitForSettle(threadId, mentionId);
     expect(codexApi.executes).toHaveLength(1);
   });
 });

@@ -70,6 +70,15 @@ impl HarnessServer for OmpHarness {
         // harness-server reports this turn's telemetry; OMP would otherwise
         // export its own duplicate spans to the sandbox's OTLP endpoint.
         command.env("OTEL_SDK_DISABLED", "true");
+        // OMP sends Anthropic requests over node:https, which ignores
+        // HTTPS_PROXY since Bun 1.4 and dials the provider directly. Its
+        // per-provider proxy routes them through Bun's fetch and iron-proxy.
+        if env::var_os("PI_PROXY").is_none()
+            && env::var_os("PI_PROXY_ANTHROPIC").is_none()
+            && let Some(proxy) = env::var_os("HTTPS_PROXY").or_else(|| env::var_os("https_proxy"))
+        {
+            command.env("PI_PROXY_ANTHROPIC", proxy);
+        }
         command
     }
 
@@ -141,7 +150,17 @@ impl HarnessServer for OmpHarness {
     fn stdin_for_turn(&self, input: &[UserInput]) -> Result<Vec<u8>> {
         prompt_command("prompt", input)
     }
-    fn stdin_for_steer(&self, input: &[UserInput]) -> Result<Vec<u8>> {
+    /// OMP takes the steer into the running prompt and answers it before the
+    /// prompt's `prompt_result` (real_omp_streaming_steer_and_resume).
+    fn steers_mid_turn(&self) -> bool {
+        true
+    }
+
+    fn stdin_for_steer(
+        &self,
+        _normalizer: &mut Self::EventNormalizer,
+        input: &[UserInput],
+    ) -> Result<Vec<u8>> {
         prompt_command("steer", input)
     }
 

@@ -1,5 +1,6 @@
 {{- if .Values.apiRs.enabled }}
 {{- $console := include "centaur.consoleValues" . | fromYaml -}}
+{{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $mcpPublicUrl := default .Values.slackbotv2.mcpPublicUrl .Values.apiRs.mcpPublicUrl -}}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $repoCacheStorageType := include "centaur.repoCacheStorageType" . -}}
@@ -16,10 +17,13 @@
 {{- $sandboxWorkflowDirList := list -}}
 {{- $skillDirs := list -}}
 {{- $publicSkillDirs := list -}}
+{{- $overlayRepoDirs := list -}}
+{{- $codemodeSandboxConnectorDirs := list -}}
 {{- range $source := $overlaySources -}}
 {{- $repo := get $source "repo" | default "" -}}
 {{- $visibility := get $source "visibility" | default "private" -}}
 {{- if $repo -}}
+{{- $overlayRepoDirs = append $overlayRepoDirs (printf "/home/agent/github/%s" $repo) -}}
 {{- with (get $source "toolsSubdir") -}}
 {{- $toolSource := dict "repo" $repo "subdir" . "visibility" $visibility -}}
 {{- with (get $source "ref") }}{{- $_ := set $toolSource "ref" . -}}{{- end -}}
@@ -38,6 +42,11 @@
 {{- if eq $visibility "public" -}}
 {{- $publicSkillDirs = append $publicSkillDirs $skillDir -}}
 {{- end -}}
+{{- end -}}
+{{- /* Code Mode connector roots: overlay copies shadow the image's baked
+connectors, so later sources come later in the list. */ -}}
+{{- with (get $source "connectorsSubdir") -}}
+{{- $codemodeSandboxConnectorDirs = append $codemodeSandboxConnectorDirs (printf "/home/agent/github/%s/%s" $repo .) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -70,12 +79,12 @@
 {{- $apiRsMetricsAnnotations = mergeOverwrite $apiRsMetricsAnnotations (.Values.apiRs.metrics.annotations | default dict) -}}
 {{- end -}}
 {{- $apiRsEtl := .Values.apiRs.etl | default dict -}}
-{{- $companyContextV1Enabled := .Values.companyContextV1.enabled -}}
+{{- $legacyCompanyContextEnabled := eq (include "centaur.legacyCompanyContextEnabled" .) "true" -}}
 {{- $companyContextEmbeddingsEnabled := dig "companyContextEmbeddings" "enabled" false $apiRsEtl -}}
 {{- $companyContextEmbeddingsModel := dig "companyContextEmbeddings" "model" "text-embedding-3-small" $apiRsEtl -}}
 {{- $companyContextEmbeddingsDimensions := dig "companyContextEmbeddings" "dimensions" 1536 $apiRsEtl -}}
 {{- $apiRsEtlEnv := list
-  (dict "name" "SLACK_ETL_ENABLED" "value" (and $companyContextV1Enabled (dig "slack" "enabled" false $apiRsEtl)))
+  (dict "name" "SLACK_ETL_ENABLED" "value" (and $legacyCompanyContextEnabled (dig "slack" "enabled" false $apiRsEtl)))
   (dict "name" "SLACK_SYNC_INTERVAL_SECONDS" "value" (dig "slack" "syncIntervalSeconds" 3600 $apiRsEtl))
   (dict "name" "SLACK_SYNC_BACKFILL_LOOKBACK_DAYS" "value" (dig "slack" "syncBackfillLookbackDays" 30 $apiRsEtl))
   (dict "name" "SLACK_SYNC_THREAD_LOOKBACK_DAYS" "value" (dig "slack" "syncThreadLookbackDays" 3 $apiRsEtl))
@@ -87,7 +96,7 @@
   (dict "name" "SLACK_BACKFILL_INTERVAL_SECONDS" "value" (dig "slack" "backfill" "intervalSeconds" 600 $apiRsEtl))
   (dict "name" "SLACK_BACKFILL_CHANNEL_BATCH_LIMIT" "value" (dig "slack" "backfill" "channelBatchLimit" 50 $apiRsEtl))
   (dict "name" "SLACK_BACKFILL_CHANNEL_PAGES_PER_JOB" "value" (dig "slack" "backfill" "channelPagesPerJob" 5 $apiRsEtl))
-  (dict "name" "SLACK_RETENTION_ENABLED" "value" (and $companyContextV1Enabled (dig "slack" "retention" "enabled" true $apiRsEtl)))
+  (dict "name" "SLACK_RETENTION_ENABLED" "value" (and $legacyCompanyContextEnabled (dig "slack" "retention" "enabled" true $apiRsEtl)))
   (dict "name" "SLACK_RETENTION_INTERVAL_MINUTES" "value" (dig "slack" "retention" "intervalMinutes" 60 $apiRsEtl))
   (dict "name" "SLACK_ETL_RETENTION_DAYS" "value" (dig "slack" "retention" "etlDays" 0 $apiRsEtl))
   (dict "name" "SLACK_DM_RETENTION_DAYS" "value" (dig "slack" "retention" "dmDays" 0 $apiRsEtl))
@@ -108,6 +117,11 @@
   (dict "name" "COMPANY_CONTEXT_EMBEDDINGS_MODEL" "value" $companyContextEmbeddingsModel)
   (dict "name" "COMPANY_CONTEXT_EMBEDDINGS_DIMENSIONS" "value" $companyContextEmbeddingsDimensions)
 -}}
+{{- if $companyContext.enabled -}}
+{{- /* Workflows that write custom documents (e.g. overlay ingest workflows) need the company-context API URL. */ -}}
+{{- $companyContextApiUrl := get .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL" | default (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port) -}}
+{{- $apiRsEtlEnv = append $apiRsEtlEnv (dict "name" "COMPANY_CONTEXT_API_URL" "value" $companyContextApiUrl) -}}
+{{- end -}}
 {{- $apiRsEtlPassthroughNames := list -}}
 {{- range $env := $apiRsEtlEnv -}}
 {{- $apiRsEtlPassthroughNames = append $apiRsEtlPassthroughNames $env.name -}}
@@ -270,9 +284,11 @@ spec:
             - name: CENTAUR_SESSION_PRINCIPAL_ADMISSION
               value: {{ .Values.apiRs.sessionPrincipalAdmission | quote }}
 {{- end }}
-{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_V2_ENABLED") }}
-            - name: CENTAUR_MCP_V2_ENABLED
-              value: {{ .Values.apiRs.mcpV2Enabled | quote }}
+            - name: CENTAUR_API_CLIENTS_ENABLED
+              value: {{ .Values.apiClients.enabled | quote }}
+{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_ENABLED") }}
+            - name: CENTAUR_MCP_ENABLED
+              value: {{ .Values.apiRs.mcpEnabled | quote }}
 {{- end }}
             - name: IRON_CONTROL_SYNC_INFRA_SECRETS
               value: {{ .Values.apiRs.syncInfraSecrets | quote }}
@@ -335,24 +351,28 @@ spec:
               value: {{ .Values.apiRs.sandboxReadyTimeoutSecs | quote }}
             - name: SESSION_SANDBOX_WARM_POOL_SIZE
               value: {{ .Values.apiRs.sandboxWarmPoolSize | quote }}
+{{- with .Values.apiRs.sandboxWarmPools }}
+            - name: SESSION_SANDBOX_WARM_POOLS
+              value: {{ toJson . | quote }}
+{{- end }}
             - name: SESSION_SANDBOX_WARM_POOL_REPLENISH_INTERVAL_SECS
               value: {{ .Values.apiRs.sandboxWarmPoolReplenishIntervalSecs | quote }}
             - name: SESSION_SANDBOX_RUNNING_LIMIT
               value: {{ .Values.apiRs.sandboxRunningLimit | quote }}
             - name: SESSION_SANDBOX_MAX_LIFETIME_SECS
-              value: {{ .Values.apiRs.sandboxMaxLifetimeSecs | quote }}
+              value: {{ .Values.apiRs.sandboxMaxLifetimeSecs | int64 | quote }}
             - name: SESSION_SANDBOX_REAP_INTERVAL_SECS
-              value: {{ .Values.apiRs.sandboxReapIntervalSecs | quote }}
+              value: {{ .Values.apiRs.sandboxReapIntervalSecs | int64 | quote }}
             - name: SESSION_EVENTS_RETENTION_DAYS
               value: {{ .Values.apiRs.sessionEventsRetentionDays | default 0 | quote }}
             - name: SESSION_EVENTS_RETENTION_SWEEP_INTERVAL_SECS
               value: {{ .Values.apiRs.sessionEventsRetentionSweepIntervalSecs | quote }}
             - name: SESSION_SANDBOX_ORPHAN_SWEEP_GRACE_SECS
-              value: {{ .Values.apiRs.sandboxOrphanSweepGraceSecs | quote }}
+              value: {{ .Values.apiRs.sandboxOrphanSweepGraceSecs | int64 | quote }}
             - name: SESSION_SANDBOX_CLEANUP_INTERVAL_SECS
-              value: {{ .Values.apiRs.sandboxCleanupIntervalSecs | quote }}
+              value: {{ .Values.apiRs.sandboxCleanupIntervalSecs | int64 | quote }}
             - name: SESSION_SANDBOX_IDLE_CLEANUP_BACKSTOP_SECS
-              value: {{ .Values.apiRs.sandboxIdleCleanupBackstopSecs | quote }}
+              value: {{ .Values.apiRs.sandboxIdleCleanupBackstopSecs | int64 | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_ENABLED
               value: {{ .Values.apiRs.activitySummary.enabled | quote }}
 {{- if .Values.apiRs.activitySummary.enabled }}
@@ -370,6 +390,12 @@ spec:
               value: {{ .Values.apiRs.activitySummary.maxOutputTokens | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT
               value: {{ .Values.apiRs.activitySummary.reasoningEffort | default "" | quote }}
+            - name: SESSION_PROGRESS_UPDATE_ENABLED
+              value: {{ .Values.apiRs.activitySummary.progressUpdates.enabled | quote }}
+            - name: SESSION_PROGRESS_UPDATE_AFTER_SECS
+              value: {{ .Values.apiRs.activitySummary.progressUpdates.afterSecs | quote }}
+            - name: SESSION_PROGRESS_UPDATE_INTERVAL_SECS
+              value: {{ .Values.apiRs.activitySummary.progressUpdates.intervalSecs | quote }}
 {{- end }}
             - name: SESSION_SANDBOX_K8S_NAMESPACE
               value: {{ .Release.Namespace | quote }}
@@ -377,6 +403,10 @@ spec:
               value: {{ printf "%s:%s" .Values.sandbox.image.repository .Values.sandbox.image.tag | quote }}
             - name: SESSION_SANDBOX_IMAGE_PULL_POLICY
               value: {{ .Values.sandbox.image.pullPolicy | quote }}
+{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_CODEMODE_IMAGE") }}
+            - name: CENTAUR_CODEMODE_IMAGE
+              value: {{ printf "%s:%s" .Values.codemode.image.repository .Values.codemode.image.tag | quote }}
+{{- end }}
 {{- if .Values.sandbox.stateVolume.enabled }}
             - name: SESSION_SANDBOX_STATE_VOLUME_ENABLED
               value: "true"
@@ -407,6 +437,14 @@ spec:
 {{- if and .Values.sandbox.podAnnotations (not (hasKey .Values.apiRs.extraEnv "SESSION_SANDBOX_POD_ANNOTATIONS")) }}
             - name: SESSION_SANDBOX_POD_ANNOTATIONS
               value: {{ toJson .Values.sandbox.podAnnotations | quote }}
+{{- end }}
+{{- if and (kindIs "bool" .Values.sandbox.hostUsers) (not (hasKey .Values.apiRs.extraEnv "SESSION_SANDBOX_HOST_USERS")) }}
+            - name: SESSION_SANDBOX_HOST_USERS
+              value: {{ .Values.sandbox.hostUsers | quote }}
+{{- end }}
+{{- if and .Values.sandbox.containerSecurityContext (not (hasKey .Values.apiRs.extraEnv "SESSION_SANDBOX_CONTAINER_SECURITY_CONTEXT")) }}
+            - name: SESSION_SANDBOX_CONTAINER_SECURITY_CONTEXT
+              value: {{ toJson .Values.sandbox.containerSecurityContext | quote }}
 {{- end }}
 {{- if and .Values.sandbox.tolerations (not (hasKey .Values.apiRs.extraEnv "SESSION_SANDBOX_TOLERATIONS")) }}
             - name: SESSION_SANDBOX_TOLERATIONS
@@ -441,11 +479,35 @@ spec:
               value: {{ .Values.ironProxy.image.pullPolicy | quote }}
             - name: KUBERNETES_IRON_PROXY_UPSTREAM_DENY_CIDRS
               value: {{ join "," .Values.ironProxy.upstreamDenyCidrs | quote }}
-{{- if and (not .Values.postgres.enabled) .Values.externalDatabase.cidrs }}
             # Per-sandbox iron-proxies forward the tool-server sidecar's pool to
-            # the core database; allow them to reach the external database.
+            # the core database; allow them to reach it and no other in-cluster
+            # Postgres.
+{{- if .Values.postgres.enabled }}
+{{- $databasePodLabels := list }}
+{{- range $key, $value := fromYaml (include "centaur.componentSelectorLabels" (dict "root" . "component" "postgres")) }}
+{{- $databasePodLabels = append $databasePodLabels (printf "%s=%s" $key $value) }}
+{{- end }}
+            - name: KUBERNETES_IRON_PROXY_DATABASE_POD_LABEL_SELECTOR
+              value: {{ join "," $databasePodLabels | quote }}
+            - name: KUBERNETES_IRON_PROXY_DATABASE_PORT
+              value: "5432"
+{{- else if or .Values.externalDatabase.cidrs .Values.externalDatabase.podSelector }}
+{{- with .Values.externalDatabase.cidrs }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_CIDRS
-              value: {{ join "," .Values.externalDatabase.cidrs | quote }}
+              value: {{ join "," . | quote }}
+{{- end }}
+{{- with .Values.externalDatabase.podSelector }}
+{{- $databasePodLabels := list }}
+{{- range $key, $value := . }}
+{{- $databasePodLabels = append $databasePodLabels (printf "%s=%s" $key $value) }}
+{{- end }}
+            - name: KUBERNETES_IRON_PROXY_DATABASE_POD_LABEL_SELECTOR
+              value: {{ join "," $databasePodLabels | quote }}
+{{- with $.Values.externalDatabase.namespace }}
+            - name: KUBERNETES_IRON_PROXY_DATABASE_NAMESPACE
+              value: {{ . | quote }}
+{{- end }}
+{{- end }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_PORT
               value: {{ .Values.externalDatabase.port | quote }}
 {{- end }}
@@ -473,10 +535,10 @@ spec:
               value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=api-rs" (include "centaur.name" .) .Release.Name | quote }}
             - name: KUBERNETES_IRON_PROXY_SYNC_POD_LABEL_SELECTOR
               value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=proxy-sync" (include "centaur.name" .) .Release.Name | quote }}
-{{- if .Values.experimentalCompanyContext.enabled }}
+{{- if $companyContext.enabled }}
             # Sandboxes call the company-context query API through their proxy.
             - name: KUBERNETES_IRON_PROXY_COMPANY_CONTEXT_URL
-              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) .Values.experimentalCompanyContext.port | quote }}
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port | quote }}
             - name: KUBERNETES_IRON_PROXY_COMPANY_CONTEXT_POD_LABEL_SELECTOR
               value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=company-context" (include "centaur.name" .) .Release.Name | quote }}
 {{- end }}
@@ -518,6 +580,19 @@ spec:
 {{- if and .Values.repoCache.enabled (gt (len $publicSkillDirs) 0) }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CENTAUR_PUBLIC_SKILL_DIRS" "value" (join ":" $publicSkillDirs)) }}
 {{- end }}
+{{- /* Only configured overlay repos may run sandbox hooks. Public-only sessions mount only public repos, so private overlays' hooks are absent there. */}}
+{{- if and .Values.repoCache.enabled (gt (len $overlayRepoDirs) 0) }}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CENTAUR_OVERLAY_REPO_DIRS" "value" (join ":" $overlayRepoDirs)) }}
+{{- end }}
+{{- if not (hasKey .Values.sandbox.extraEnv "CENTAUR_CODEMODE_CONNECTORS") }}
+{{- /* Code Mode connector roots: the image's baked connectors, then overlay
+copies in source order (later roots shadow earlier ones). */}}
+{{- $codemodeSandboxConnectorRoots := list "/opt/centaur/connectors" -}}
+{{- if and .Values.repoCache.enabled (gt (len $codemodeSandboxConnectorDirs) 0) -}}
+{{- $codemodeSandboxConnectorRoots = concat $codemodeSandboxConnectorRoots $codemodeSandboxConnectorDirs -}}
+{{- end }}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CENTAUR_CODEMODE_CONNECTORS" "value" (join ":" $codemodeSandboxConnectorRoots)) }}
+{{- end }}
 {{- if not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_EMBEDDINGS_ENABLED") }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_EMBEDDINGS_ENABLED" "value" ($companyContextEmbeddingsEnabled | toString)) }}
 {{- end }}
@@ -527,15 +602,18 @@ spec:
 {{- if not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_EMBEDDINGS_DIMENSIONS") }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_EMBEDDINGS_DIMENSIONS" "value" ($companyContextEmbeddingsDimensions | toString)) }}
 {{- end }}
-{{- if and .Values.experimentalCompanyContext.enabled (not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL")) }}
+{{- if and $companyContext.enabled (not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL")) }}
 {{- /* The company_context tool's v2 commands call this query API through the proxy. */}}
-{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_API_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) .Values.experimentalCompanyContext.port)) }}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_API_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port)) }}
 {{- end }}
 {{- if .Values.codex.customProviders }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CODEX_CUSTOM_PROVIDERS" "value" (.Values.codex.customProviders | toJson)) }}
 {{- end }}
 {{- if not (hasKey .Values.sandbox.extraEnv "CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS") }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS" "value" (.Values.sandbox.telemetry.captureTranscripts | toString)) }}
+{{- end }}
+{{- if not (hasKey .Values.sandbox.extraEnv "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES") }}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES" "value" (.Values.sandbox.telemetry.captureToolTraces | toString)) }}
 {{- end }}
 {{- range $k, $v := .Values.sandbox.extraEnv }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" $k "value" ($v | toString)) }}
@@ -561,6 +639,16 @@ spec:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sIRON_CONTROL_INITIAL_API_KEY" .Values.secretManager.envPrefix }}
+            # Principals and their effective config are read from the console
+            # database directly, in read-only sessions. The scheduled-task
+            # scheduler also claims and updates scheduled_tasks rows there.
+            - name: IRON_CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sIRON_CONTROL_DATABASE_URL" .Values.secretManager.envPrefix }}
+            - name: IRON_CONTROL_DATABASE_NAME
+              value: {{ $console.database.name | quote }}
 {{- if and .Values.toolServer.enabled (not .Values.toolServer.repo) (eq (len $toolSources) 0) }}
 {{- fail "toolServer.repo (owner/name) must be set when toolServer.enabled=true" }}
 {{- end }}
@@ -615,7 +703,11 @@ spec:
 {{- range $name, $value := .Values.apiRs.extraEnv }}
 {{- if ne $name "SESSION_SANDBOX_PASSTHROUGH_ENV" }}
             - name: {{ $name }}
+{{- if kindIs "map" $value }}
+{{ toYaml $value | nindent 14 }}
+{{- else }}
               value: {{ $value | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
           envFrom:
@@ -677,10 +769,6 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ $apiRsName }}
-{{- with $apiRsMetricsAnnotations }}
-  annotations:
-{{ toYaml . | nindent 4 }}
-{{- end }}
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
 spec:

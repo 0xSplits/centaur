@@ -15,6 +15,15 @@ SANDBOX_ADMIN_PRINCIPALS_PATH = "/api/v1/sandbox/admin/principals"
 SANDBOX_ADMIN_ROLES_PATH = "/api/v1/sandbox/admin/roles"
 SANDBOX_ADMIN_GRANTS_PATH = "/api/v1/sandbox/admin/grants"
 SANDBOX_ADMIN_SECRETS_PATH = "/api/v1/sandbox/admin/secrets"
+SANDBOX_ADMIN_STATIC_SECRETS_PATH = "/api/v1/sandbox/admin/static_secrets"
+SANDBOX_ADMIN_PG_DSN_SECRETS_PATH = "/api/v1/sandbox/admin/pg_dsn_secrets"
+SANDBOX_ADMIN_GCP_ID_TOKEN_SECRETS_PATH = "/api/v1/sandbox/admin/gcp_id_token_secrets"
+# Secret kinds an admin can create and edit from a sandbox, by kind and grant key.
+ADMIN_WRITABLE_SECRET_PATHS = {
+    "static": SANDBOX_ADMIN_STATIC_SECRETS_PATH,
+    "pg_dsn": SANDBOX_ADMIN_PG_DSN_SECRETS_PATH,
+    "gcp_id_token": SANDBOX_ADMIN_GCP_ID_TOKEN_SECRETS_PATH,
+}
 SANDBOX_ADMIN_SLACK_EXTERNAL_TEAMS_PATH = "/api/v1/sandbox/admin/slack_external_teams"
 ADMIN_PAGE_LIMIT = 200
 
@@ -126,22 +135,31 @@ class ConsoleClient:
         name: str,
         prompt: str,
         cron_expression: str | None = None,
-        delivery_channel: str = "dm",
+        delivery_channel: str | None = None,
         enabled: bool = True,
+        personal: bool = False,
     ) -> dict[str, Any]:
-        """Create an ad-hoc or Pacific Time cron task."""
+        """Create an ad-hoc or Pacific Time cron task.
+
+        Omitting ``delivery_channel`` delivers to the user's DM, or to the
+        channel when called from a Slack channel thread. ``personal`` creates
+        the task for the requester of the current turn instead of the channel;
+        it always delivers to their DM.
+        """
+        data: dict[str, Any] = {
+            "name": name,
+            "prompt": prompt,
+            "cron_expression": cron_expression,
+            "enabled": enabled,
+        }
+        if delivery_channel is not None:
+            data["delivery_channel"] = delivery_channel
+        if personal:
+            data["owner"] = "me"
         result = self._scheduled_task_request(
             SANDBOX_SCHEDULED_TASKS_PATH,
             method="POST",
-            json={
-                "data": {
-                    "name": name,
-                    "prompt": prompt,
-                    "cron_expression": cron_expression,
-                    "delivery_channel": delivery_channel,
-                    "enabled": enabled,
-                }
-            },
+            json={"data": data},
         )
         if not isinstance(result, dict):
             raise RuntimeError(
@@ -210,6 +228,29 @@ class ConsoleClient:
             )
         return self._admin_list_all(SANDBOX_ADMIN_PRINCIPALS_PATH)
 
+    def admin_create_principal(
+        self,
+        slack_channel_id: str | None = None,
+        slack_user_id: str | None = None,
+        workflow_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a Slack channel, Slack user, or workflow principal; the Console derives its foreign ID."""
+        identities = {
+            "slack_channel": ("slack_channel_id", slack_channel_id),
+            "slack_dm": ("slack_user_id", slack_user_id),
+            "workflow": ("workflow_name", workflow_name),
+        }
+        given = [
+            (kind, key, value) for kind, (key, value) in identities.items() if value is not None
+        ]
+        if len(given) != 1:
+            raise ValueError(
+                "pass exactly one of slack_channel_id, slack_user_id, or workflow_name"
+            )
+        kind, key, value = given[0]
+        data = {"kind": kind, key: value}
+        return self._admin_object(SANDBOX_ADMIN_PRINCIPALS_PATH, method="POST", json={"data": data})
+
     def admin_principal(self, principal: str) -> dict[str, Any]:
         """Read a principal by OID or foreign ID, with its roles and direct grants."""
         result = self._admin_object(
@@ -251,25 +292,43 @@ class ConsoleClient:
         """List grantable secrets, optionally filtered by name or foreign ID."""
         return self._admin_list(SANDBOX_ADMIN_SECRETS_PATH, {"q": query} if query else None)
 
+    def admin_secret_document(self, secret: str) -> dict[str, Any]:
+        """Read a static, pg_dsn, or gcp_id_token secret's document (never its value) by OID, foreign ID, or name."""
+        return self._admin_object(self._admin_writable_secret_path(secret))
+
+    def admin_create_secret(self, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a static, pg_dsn, or gcp_id_token secret from a Console API document."""
+        if kind not in ADMIN_WRITABLE_SECRET_PATHS:
+            raise ValueError("kind must be static, pg_dsn, or gcp_id_token")
+        return self._admin_object(
+            ADMIN_WRITABLE_SECRET_PATHS[kind], method="POST", json={"data": data}
+        )
+
+    def admin_update_secret(self, secret: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Update the given fields of a static, pg_dsn, or gcp_id_token secret; omitted fields are kept."""
+        return self._admin_object(
+            self._admin_writable_secret_path(secret), method="PATCH", json={"data": data}
+        )
+
     def admin_grant_secret(self, principal: str, secret: str) -> dict[str, Any]:
         """Grant a secret (OID, foreign ID, or name) directly to a principal."""
-        principal_id = self._admin_principal_id(principal)
-        match = self._admin_secret(secret)
-        return self._admin_object(
-            SANDBOX_ADMIN_GRANTS_PATH,
-            method="POST",
-            json={"data": {"principal_id": principal_id, match["grant_key"]: match["id"]}},
-        )
+        return self._admin_grant("principal_id", self._admin_principal_id(principal), secret)
 
     def admin_revoke_secret(self, principal: str, secret: str) -> None:
         """Revoke a secret granted directly to a principal."""
         principal_id = self._admin_principal_id(principal)
-        match = self._admin_secret(secret)
-        grants = self._admin_list_all(f"{SANDBOX_ADMIN_PRINCIPALS_PATH}/{principal_id}/grants")
-        grant = next((g for g in grants if g.get(match["grant_key"]) == match["id"]), None)
-        if grant is None:
-            raise RuntimeError(f"{secret} is not granted directly to {principal}")
-        self._admin_request(f"{SANDBOX_ADMIN_GRANTS_PATH}/{grant['id']}", method="DELETE")
+        self._admin_revoke(
+            f"{SANDBOX_ADMIN_PRINCIPALS_PATH}/{principal_id}/grants", secret, principal
+        )
+
+    def admin_grant_role_secret(self, role: str, secret: str) -> dict[str, Any]:
+        """Grant a secret to a role, and so to every principal that holds the role."""
+        return self._admin_grant("role_id", self._admin_role_id(role), secret)
+
+    def admin_revoke_role_secret(self, role: str, secret: str) -> None:
+        """Revoke a secret granted to a role."""
+        role_id = self._admin_role_id(role)
+        self._admin_revoke(f"{SANDBOX_ADMIN_ROLES_PATH}/{role_id}/grants", secret, role)
 
     def admin_set_slack_permission(
         self,
@@ -353,9 +412,35 @@ class ConsoleClient:
             raise RuntimeError(f"{found} matched {secret}; pass the secret OID")
         return matches[0]
 
+    def _admin_writable_secret_path(self, secret: str) -> str:
+        match = self._admin_secret(secret)
+        kind = match["grant_key"].removesuffix("_secret_id")
+        if kind not in ADMIN_WRITABLE_SECRET_PATHS:
+            raise RuntimeError(f"{secret} is a {kind} secret; edit it in the Console UI")
+        return f"{ADMIN_WRITABLE_SECRET_PATHS[kind]}/{match['id']}"
+
+    def _admin_role_id(self, role: str) -> str:
+        path = self._admin_ref_path(SANDBOX_ADMIN_ROLES_PATH, role, "role_")
+        return self._admin_object(path)["id"]
+
     def _admin_principal_and_role_ids(self, principal: str, role: str) -> tuple[str, str]:
-        role_path = self._admin_ref_path(SANDBOX_ADMIN_ROLES_PATH, role, "role_")
-        return self._admin_principal_id(principal), self._admin_object(role_path)["id"]
+        return self._admin_principal_id(principal), self._admin_role_id(role)
+
+    def _admin_grant(self, grantee_key: str, grantee_id: str, secret: str) -> dict[str, Any]:
+        match = self._admin_secret(secret)
+        return self._admin_object(
+            SANDBOX_ADMIN_GRANTS_PATH,
+            method="POST",
+            json={"data": {grantee_key: grantee_id, match["grant_key"]: match["id"]}},
+        )
+
+    def _admin_revoke(self, grants_path: str, secret: str, grantee: str) -> None:
+        match = self._admin_secret(secret)
+        grants = self._admin_list_all(grants_path)
+        grant = next((g for g in grants if g.get(match["grant_key"]) == match["id"]), None)
+        if grant is None:
+            raise RuntimeError(f"{secret} is not granted directly to {grantee}")
+        self._admin_request(f"{SANDBOX_ADMIN_GRANTS_PATH}/{grant['id']}", method="DELETE")
 
     @staticmethod
     def _admin_ref_path(collection: str, ref: str, oid_prefix: str) -> str:

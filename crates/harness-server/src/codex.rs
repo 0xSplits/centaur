@@ -136,9 +136,7 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
     let mut request_id = 1_i64;
     let mut thread_id: Option<String> = None;
     let mut thread_model: Option<String> = None;
-    // The provider the thread was started/resumed on. codex pins the provider at
-    // thread start (the app-server protocol has no per-turn provider), so this
-    // lets a later conflicting override be surfaced rather than silently dropped.
+    // A provider change requires a fresh app-server to resume the persisted thread.
     let mut thread_provider: Option<String> = None;
     let (command_tx, command_rx) = mpsc::channel();
     let (active_turn_tx, active_turn_rx) = mpsc::channel();
@@ -227,10 +225,24 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                 reasoning,
                 trace_context,
             }) => {
+                crate::session_prompt::run_session_prompt_hooks(Some(&trace_context), "codex");
                 let traceparent = trace_context.effective_traceparent();
-                let model = model.or_else(|| config.default_model());
-                let model_provider =
-                    config.model_provider_for(provider.as_deref(), model.as_deref());
+                let requested_provider = provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|provider| !provider.is_empty());
+                // A new model without a provider takes that model's default
+                // route; this is the only place the default is resolved.
+                let model_changed = model
+                    .as_deref()
+                    .is_some_and(|model| thread_model.as_deref() != Some(model));
+                let model = model
+                    .or_else(|| thread_model.clone())
+                    .or_else(|| config.default_model());
+                let model_provider = match (requested_provider, thread_provider.as_deref()) {
+                    (None, Some(pinned)) if !model_changed => pinned.to_owned(),
+                    _ => config.model_provider_for(requested_provider, model.as_deref()),
+                };
                 let mut telemetry = TurnTelemetry::new(
                     Some(&trace_context),
                     crate::HarnessKind::Codex,
@@ -241,14 +253,68 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                 );
                 turn_active.store(true, Ordering::SeqCst);
                 let result = (|| -> Result<()> {
+                    let switching_provider = thread_provider
+                        .as_deref()
+                        .is_some_and(|pinned| pinned != model_provider);
+                    if codex
+                        .as_ref()
+                        .is_some_and(|child| child.model_provider != model_provider)
+                    {
+                        // Codex admits resume and input only on the provider the
+                        // app-server was launched with, and ignores resume overrides
+                        // for a loaded thread. A fresh app-server launched on the new
+                        // provider resumes its persisted history there.
+                        codex = None;
+                    }
+                    if let Some(child) = codex.as_mut()
+                        && child.child.try_wait()?.is_some()
+                    {
+                        codex = None;
+                    }
                     if codex.is_none() {
-                        let mut child = CodexJsonRpcChild::spawn()?;
+                        let mut child = CodexJsonRpcChild::spawn(&model_provider)?;
                         initialize_codex(
                             &mut child,
                             &mut stdout,
                             &mut request_id,
                             traceparent.as_deref(),
                         )?;
+                        // A relay/app-server may exit between turns while the
+                        // surrounding sandbox remains healthy. Restore the
+                        // current conversation before sending any new input.
+                        if let Some(resume_id) = thread_id.clone() {
+                            // Codex 0.166+ rejects resuming a thread on a provider
+                            // other than its saved one, so a provider switch forks
+                            // the conversation, history included, onto the new one.
+                            let open = if switching_provider {
+                                OpenThread::Fork(&resume_id)
+                            } else {
+                                OpenThread::Resume(&resume_id)
+                            };
+                            let resumed = start_or_resume_thread(
+                                &mut child,
+                                &mut stdout,
+                                &mut request_id,
+                                model.as_deref().or(thread_model.as_deref()),
+                                &model_provider,
+                                open,
+                                traceparent.as_deref(),
+                            )?;
+                            if switching_provider {
+                                if resumed.provider.as_deref() != Some(&model_provider) {
+                                    return Err(HarnessServerError::Protocol(format!(
+                                        "Codex did not switch to provider `{model_provider}`; message was not sent"
+                                    )));
+                                }
+                                thread_id = Some(resumed.id);
+                                thread_provider = Some(model_provider.clone());
+                                thread_model = resumed.model;
+                            } else if resumed.id != resume_id {
+                                return Err(HarnessServerError::Protocol(
+                                    "Codex app-server resumed a different thread".to_owned(),
+                                ));
+                            }
+                        }
                         codex = Some(child);
                     }
                     run_codex_user_turn(
@@ -261,7 +327,6 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                         input,
                         client_user_message_id,
                         (model, model_provider),
-                        provider,
                         reasoning,
                         &active_turn_rx,
                         traceparent.as_deref(),
@@ -276,6 +341,16 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                 turn_active.store(false, Ordering::SeqCst);
                 drain_codex_active_turn_requests(&active_turn_rx);
                 if let Err(error) = result {
+                    if matches!(
+                        error,
+                        HarnessServerError::CodexTransport(_)
+                            | HarnessServerError::CodexExited { .. }
+                    ) {
+                        // Do not replay this turn: a disconnect can happen
+                        // after the server accepted it or ran tools. The next
+                        // explicit user turn will start a fresh child and resume.
+                        codex = None;
+                    }
                     let fallback_thread_id = thread_id.as_deref().unwrap_or("codex");
                     eprintln!("Codex blocks turn failed: {error:#}");
                     write_blocks_error(&mut stdout, fallback_thread_id, "turn", error.to_string())?;
@@ -354,7 +429,6 @@ fn run_codex_user_turn<W: Write>(
     input: Vec<UserInput>,
     client_user_message_id: Option<String>,
     model_and_provider: (Option<String>, String),
-    requested_provider: Option<String>,
     reasoning: Option<String>,
     active_turn_rx: &Receiver<CodexActiveTurnRequest>,
     traceparent: Option<&str>,
@@ -368,25 +442,12 @@ fn run_codex_user_turn<W: Write>(
             request_id,
             model.as_deref(),
             &model_provider,
+            OpenThread::New,
             traceparent,
         )?;
         *thread_id = Some(thread.id);
         *thread_model = thread.model;
         *thread_provider = Some(model_provider.clone());
-    } else if let (Some(requested), Some(pinned)) =
-        (requested_provider.as_deref(), thread_provider.as_deref())
-        && requested != pinned
-    {
-        // codex pins the provider at thread start, so an explicit mid-thread
-        // override (e.g. a later `--bedrock`) cannot take effect. Surface it
-        // rather than silently staying on the pinned provider; switching
-        // providers requires a new thread (a harness flag like `--bedrock`
-        // already restarts across harnesses, but a codex->codex provider switch
-        // does not).
-        eprintln!(
-            "Codex provider `{requested}` ignored: this thread is pinned to `{pinned}` \
-             (provider is fixed at thread start; start a new thread to switch providers)"
-        );
     }
     if let Some(model) = model.as_deref() {
         *thread_model = Some(model.to_owned());
@@ -474,6 +535,18 @@ fn run_codex_user_turn<W: Write>(
 struct StartedCodexThread {
     id: String,
     model: Option<String>,
+    provider: Option<String>,
+}
+
+/// How to open the Codex thread a turn runs on.
+#[derive(Clone, Copy)]
+enum OpenThread<'a> {
+    /// Start a thread, or resume `CODEX_CONTINUE_THREAD_ID` when set.
+    New,
+    /// Resume a thread on its saved provider.
+    Resume(&'a str),
+    /// Fork a thread's history onto a different provider.
+    Fork(&'a str),
 }
 
 fn start_or_resume_thread<W: Write>(
@@ -482,14 +555,21 @@ fn start_or_resume_thread<W: Write>(
     request_id: &mut i64,
     model: Option<&str>,
     model_provider: &str,
+    open: OpenThread<'_>,
     traceparent: Option<&str>,
 ) -> Result<StartedCodexThread> {
     let cwd = env::current_dir()?.display().to_string();
-    let resume = env::var("CODEX_CONTINUE_THREAD_ID")
+    let initial_resume = env::var("CODEX_CONTINUE_THREAD_ID")
         .or_else(|_| env::var("AMP_CONTINUE_THREAD_ID"))
         .unwrap_or_default();
-    let (method, mut params) = if resume.trim().is_empty() {
-        (
+    let open = match open {
+        OpenThread::New if !initial_resume.trim().is_empty() => {
+            OpenThread::Resume(initial_resume.trim())
+        }
+        open => open,
+    };
+    let (method, mut params) = match open {
+        OpenThread::New => (
             "thread/start",
             json!({
                 "cwd": cwd,
@@ -498,12 +578,11 @@ fn start_or_resume_thread<W: Write>(
                 "sandbox": "danger-full-access",
                 "modelProvider": model_provider,
             }),
-        )
-    } else {
-        (
+        ),
+        OpenThread::Resume(thread_id) => (
             "thread/resume",
             json!({
-                "threadId": resume.trim(),
+                "threadId": thread_id.trim(),
                 "cwd": cwd,
                 "approvalPolicy": "never",
                 "approvalsReviewer": "user",
@@ -511,7 +590,18 @@ fn start_or_resume_thread<W: Write>(
                 "modelProvider": model_provider,
                 "excludeTurns": false,
             }),
-        )
+        ),
+        OpenThread::Fork(thread_id) => (
+            "thread/fork",
+            json!({
+                "threadId": thread_id.trim(),
+                "cwd": cwd,
+                "approvalPolicy": "never",
+                "approvalsReviewer": "user",
+                "sandbox": "danger-full-access",
+                "modelProvider": model_provider,
+            }),
+        ),
     };
     // Start the thread on the model its first turn runs. Without this, the
     // thread starts on config.toml's `model` and switches on its first turn,
@@ -520,11 +610,28 @@ fn start_or_resume_thread<W: Write>(
     if let Some(model) = model {
         params["model"] = Value::String(model.to_owned());
     }
+    // A custom provider can opt out of Codex's hosted `web_search` tool (e.g. a
+    // self-hosted model whose endpoint rejects hosted tools). A provider switch
+    // always opens the thread in a fresh app-server, so the override tracks the provider.
+    if custom_provider_disables_web_search(
+        env::var("CODEX_CUSTOM_PROVIDERS").ok().as_deref(),
+        model_provider,
+    ) {
+        params["config"] = json!({ "web_search": "disabled" });
+    }
 
     let id = next_request_id(request_id);
     codex.send_request(id, method, params, traceparent)?;
     let result = codex.read_response_or_forward(id, stdout, None)?;
     started_codex_thread_from_response(&result, method)
+}
+
+/// Whether a custom provider in `CODEX_CUSTOM_PROVIDERS` sets
+/// `webSearch: false`. Absent, `true`, or malformed config keeps Codex's default.
+fn custom_provider_disables_web_search(raw: Option<&str>, provider: &str) -> bool {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok())
+        .and_then(|providers| providers.get(provider)?.get("webSearch")?.as_bool())
+        == Some(false)
 }
 
 fn started_codex_thread_from_response(result: &Value, method: &str) -> Result<StartedCodexThread> {
@@ -541,7 +648,15 @@ fn started_codex_thread_from_response(result: &Value, method: &str) -> Result<St
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_owned);
-    Ok(StartedCodexThread { id, model })
+    let provider = result
+        .get("modelProvider")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(StartedCodexThread {
+        id,
+        model,
+        provider,
+    })
 }
 
 struct CodexJsonRpcChild {
@@ -549,13 +664,17 @@ struct CodexJsonRpcChild {
     stdin: ChildStdin,
     stdout: Receiver<io::Result<String>>,
     citations: CodexCitationFilter,
+    /// The provider this app-server was launched on. Codex 0.166+ rejects
+    /// resume and input for a thread whose provider differs from it.
+    model_provider: String,
 }
 
 impl CodexJsonRpcChild {
-    fn spawn() -> Result<Self> {
+    fn spawn(model_provider: &str) -> Result<Self> {
         let bin = codex_bin();
         let mut child = ProcessCommand::new(&bin)
-            .args(["app-server", "--listen", "stdio://"])
+            .args(["app-server", "--listen", "stdio://", "-c"])
+            .arg(model_provider_override(model_provider))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -601,6 +720,7 @@ impl CodexJsonRpcChild {
             stdin,
             stdout: stdout_rx,
             citations: CodexCitationFilter::default(),
+            model_provider: model_provider.to_owned(),
         })
     }
 
@@ -635,9 +755,12 @@ impl CodexJsonRpcChild {
     }
 
     fn write_value(&mut self, value: &Value) -> Result<()> {
-        serde_json::to_writer(&mut self.stdin, value)?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()?;
+        let mut line = serde_json::to_vec(value)?;
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .and_then(|()| self.stdin.flush())
+            .map_err(HarnessServerError::CodexTransport)?;
         Ok(())
     }
 
@@ -825,11 +948,8 @@ impl CodexJsonRpcChild {
     fn read_value(&mut self) -> Result<Value> {
         loop {
             let line = match self.stdout.recv() {
-                Ok(line) => line?,
-                Err(_) => {
-                    let status = self.child.wait()?;
-                    return Err(HarnessServerError::CodexExited { status });
-                }
+                Ok(line) => line.map_err(HarnessServerError::CodexTransport)?,
+                Err(_) => return Err(self.disconnected_stdout_error()),
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -842,11 +962,10 @@ impl CodexJsonRpcChild {
     fn read_value_timeout(&mut self, timeout: Duration) -> Result<Option<Value>> {
         loop {
             let line = match self.stdout.recv_timeout(timeout) {
-                Ok(line) => line?,
+                Ok(line) => line.map_err(HarnessServerError::CodexTransport)?,
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => {
-                    let status = self.child.wait()?;
-                    return Err(HarnessServerError::CodexExited { status });
+                    return Err(self.disconnected_stdout_error());
                 }
             };
             let trimmed = line.trim();
@@ -854,6 +973,19 @@ impl CodexJsonRpcChild {
                 continue;
             }
             return Ok(Some(serde_json::from_str(trimmed)?));
+        }
+    }
+
+    fn disconnected_stdout_error(&mut self) -> HarnessServerError {
+        // EOF does not guarantee process exit. A relay can close its transport
+        // while still running cleanup; waiting here would hang the user turn.
+        match self.child.try_wait() {
+            Ok(Some(status)) => HarnessServerError::CodexExited { status },
+            Ok(None) => HarnessServerError::CodexTransport(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "app-server stdout closed",
+            )),
+            Err(error) => HarnessServerError::CodexTransport(error),
         }
     }
 }
@@ -1049,6 +1181,12 @@ fn next_request_id(request_id: &mut i64) -> i64 {
     id
 }
 
+/// A `-c` override selecting `provider` as the app-server's configured provider.
+/// A JSON string is a valid TOML basic string, so any provider id round-trips.
+fn model_provider_override(provider: &str) -> String {
+    format!("model_provider={}", Value::String(provider.to_owned()))
+}
+
 fn codex_bin() -> String {
     if let Ok(bin) = env::var("CODEX_BIN") {
         return bin;
@@ -1116,6 +1254,20 @@ mod tests {
             codex.model_provider_for(Some("amazon-bedrock"), Some("anthropic/claude-fable-5")),
             "amazon-bedrock"
         );
+    }
+
+    #[test]
+    fn custom_provider_web_search_reads_provider_catalog() {
+        let raw = r#"{"off":{"webSearch":false},"on":{"webSearch":true},"unset":{"name":"U"},"bad":{"webSearch":"false"}}"#;
+        assert!(custom_provider_disables_web_search(Some(raw), "off"));
+        for provider in ["on", "unset", "bad", "openai"] {
+            assert!(
+                !custom_provider_disables_web_search(Some(raw), provider),
+                "{provider}"
+            );
+        }
+        assert!(!custom_provider_disables_web_search(Some("{"), "off"));
+        assert!(!custom_provider_disables_web_search(None, "off"));
     }
 
     #[test]

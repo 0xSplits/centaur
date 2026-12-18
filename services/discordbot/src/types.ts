@@ -95,6 +95,12 @@ export type DiscordbotOptions = {
   apiUrl: string;
   applicationId: string;
   botToken: string;
+  /**
+   * Discord delta (mirrors teamsbot's allowed channel ids): channel ids the
+   * bot answers in; threads count as their parent channel. Empty means every
+   * channel in an allowlisted guild.
+   */
+  channelAllowlist?: readonly string[];
   discordApiUrl?: string;
   fetch?: DiscordbotFetch;
   guildAllowlist?: readonly string[];
@@ -114,6 +120,13 @@ export type DiscordbotOptions = {
   recoverRenderObligationsOnStart?: boolean;
   state?: StateAdapter;
   stateKeyPrefix?: string;
+  /**
+   * Channel (or thread) ids where a bare "status"/"health" mention gets the
+   * control-plane status reply. Empty/unset disables the fast-path entirely —
+   * the report surfaces cross-platform activity (session titles, requester
+   * names, error snippets), so exposure is an explicit per-channel opt-in.
+   */
+  statusChannelAllowlist?: readonly string[];
   /**
    * Discord delta (mirrors slackbotv2's `triggerBotAllowlist`): bot user ids
    * whose messages may trigger/append despite being bot-authored.
