@@ -1,7 +1,7 @@
 //! End-to-end tests against a Postgres database holding Console's schema.
 //!
-//! Set `PROXY_SYNC_TEST_DATABASE_URL` to a database prepared with Console's
-//! `bin/rails db:schema:load`. Each test inserts its own uniquely named rows,
+//! Set `PROXY_SYNC_TEST_DATABASE_URL` to a database migrated with
+//! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test inserts its own uniquely named rows,
 //! so tests can share one database and run in parallel.
 
 use std::{env, sync::Arc};
@@ -10,6 +10,9 @@ use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
+};
+use centaur_codemode_protocol::token::{
+    TTL_SECS, ToolPolicy, TurnGrant, TurnTokenSigner, TurnTokenVerifier, testing,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::{Value, json};
@@ -25,6 +28,7 @@ const SALT: &str = "dev_ar_encryption_key_derivation_salt_000000000";
 const ENCRYPTED: &str =
     r#"{"p":"xOiyro9XYBkfABUF","h":{"iv":"pCjJC5SxH78ZN0Nm","at":"s9DIUyHAkF8ZAthKO6ROtw=="}}"#;
 const JWT_SECRET: &str = "integration-test-signing-key";
+const CODEMODE_SYNC_TOKEN: &str = "integration-test-codemode-sync-token";
 
 // Console's grant priorities: direct grants default to 100, role grants to 0.
 const DIRECT: i32 = 100;
@@ -53,6 +57,7 @@ struct Fixture {
     state: AppState,
     admin: i64,
     unique: String,
+    turn_signer: TurnTokenSigner,
 }
 
 #[derive(Clone, Copy)]
@@ -69,17 +74,21 @@ impl Fixture {
     async fn with_jwt(enabled: bool) -> Option<Self> {
         let pool = database().await?;
         let unique = format!("{:032x}", rand_suffix());
+        let (private, public) = testing::pair();
+        let turn_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let state = AppState {
             ssh_targets: vec![],
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
+            codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
+            codemode_token_verifier: enabled
+                .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),
             api_hosts: if enabled {
                 vec!["api.internal".to_owned()]
             } else {
                 vec![]
             },
-            console_host: None,
             sync_cache: Arc::new(SyncCache::default()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
         };
@@ -96,6 +105,7 @@ impl Fixture {
             state,
             admin,
             unique,
+            turn_signer,
         })
     }
 
@@ -142,10 +152,10 @@ impl Fixture {
             Grantee::Principal(id) => (Some(id), None),
             Grantee::Role(id) => (None, Some(id)),
         };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO grants (principal_id, role_id, {column}, priority, created_by_id, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, now(), now())"
-        ))
+        )))
         .bind(principal)
         .bind(role)
         .bind(secret)
@@ -157,10 +167,10 @@ impl Fixture {
     }
 
     async fn rule(&self, column: &str, secret: i64, host: &str) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO request_rules ({column}, host, position, created_at, updated_at) \
              VALUES ($1, $2, 0, now(), now())"
-        ))
+        )))
         .bind(secret)
         .bind(host)
         .execute(&self.pool)
@@ -176,10 +186,10 @@ impl Fixture {
         config: Value,
         broker: Option<i64>,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO secret_sources ({column}, source_type, config, broker_credential_id, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, now(), now())"
-        ))
+        )))
         .bind(owner)
         .bind(source_type)
         .bind(config)
@@ -380,10 +390,10 @@ impl Fixture {
         upload: bool,
         history: bool,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO slack_channel_permissions ({column}, channel_id, upload_enabled, history_enabled, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, now(), now())"
-        ))
+        )))
         .bind(owner)
         .bind(channel)
         .bind(upload)
@@ -413,7 +423,11 @@ impl Fixture {
     }
 
     async fn update(&self, sql: &str, id: i64) {
-        sqlx::query(sql).bind(id).execute(&self.pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
     }
 
     /// Console bumps a principal's cache version whenever its config changes.
@@ -446,6 +460,35 @@ impl Fixture {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body
+    }
+
+    /// Posts to the tenancy config route with the proxy credential and the
+    /// tenant token in their respective headers.
+    async fn codemode(
+        &self,
+        proxy_token: Option<&str>,
+        tenant_token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request =
+            Request::post(CODEMODE_ENDPOINT).header("content-type", "application/json");
+        if let Some(token) = proxy_token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(token) = tenant_token {
+            request = request.header("x-iron-tenant-token", token);
+        }
+        let response = router(self.state.clone())
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn turn_token(&self, principal: i64, requester: Option<i64>, now: i64) -> String {
+        turn_token(&self.turn_signer, principal, requester, now)
     }
 }
 
@@ -572,8 +615,6 @@ async fn role_and_direct_grants_resolve_to_the_strongest_priority() {
     assert_eq!(transform_names(&body), vec!["gcp_auth"]);
 }
 
-// Before the Rails resolver was removed, the parity test confirmed Console
-// resolved this scenario identically.
 #[tokio::test]
 async fn conflicting_credentials_resolve_like_console() {
     let Some(f) = Fixture::new().await else {
@@ -847,7 +888,7 @@ async fn postgres_routes_pick_the_strongest_grant_and_render_settings() {
 }
 
 #[tokio::test]
-async fn api_jwt_carries_direct_and_role_slack_permissions() {
+async fn sandbox_token_carries_direct_and_role_slack_permissions() {
     let Some(f) = Fixture::with_jwt(true).await else {
         return;
     };
@@ -862,18 +903,11 @@ async fn api_jwt_carries_direct_and_role_slack_permissions() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let secret = &body["secrets"][0];
+    let secrets = body["secrets"].as_array().unwrap();
+    assert_eq!(secrets.len(), 1, "one sandbox token per proxy");
+    let secret = &secrets[0];
     assert_eq!(secret["rules"], json!([{ "host": "api.internal" }]));
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-    validation.set_audience(&["centaur-api"]);
-    validation.set_issuer(&["centaur-console"]);
-    let claims = jsonwebtoken::decode::<Value>(
-        secret["source"]["value"].as_str().unwrap(),
-        &jsonwebtoken::DecodingKey::from_secret(JWT_SECRET.as_bytes()),
-        &validation,
-    )
-    .unwrap()
-    .claims;
+    let claims = decode_sandbox_token(secret);
     assert_eq!(
         claims["slack"],
         json!({
@@ -882,6 +916,746 @@ async fn api_jwt_carries_direct_and_role_slack_permissions() {
             "history_channels": ["C0000000001"]
         })
     );
+    assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
+}
+
+#[tokio::test]
+async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
+    let Some(mut f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    // Both surfaces share one api-rs listener, so both hosts receive the same
+    // token and there is no second injection to order.
+    f.state.api_hosts.push("console.internal".to_owned());
+    let principal = f.principal("principal").await;
+    let token = f.proxy(Some(principal), None, json!({})).await;
+
+    let body = f.sync(&token).await;
+    let secrets = body["secrets"].as_array().unwrap();
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(
+        secrets[0]["rules"],
+        json!([{ "host": "api.internal" }, { "host": "console.internal" }])
+    );
+    let claims = decode_sandbox_token(&secrets[0]);
+    assert_eq!(claims["sandbox_id"], f.name("proxy"));
+    assert_eq!(
+        claims["capabilities"],
+        json!([
+            "slack.proxy",
+            "sandbox.permissions",
+            "sandbox.skills",
+            "sandbox.tasks",
+            "sandbox.oauth_apps"
+        ])
+    );
+    assert_eq!(claims["console_delegate"], false);
+}
+
+fn decode_sandbox_token(secret: &Value) -> Value {
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_audience(&[crate::tokens::SANDBOX_TOKEN_AUDIENCE]);
+    validation.set_issuer(&[crate::tokens::SANDBOX_TOKEN_ISSUER]);
+    jsonwebtoken::decode::<Value>(
+        secret["source"]["value"].as_str().unwrap(),
+        &jsonwebtoken::DecodingKey::from_secret(JWT_SECRET.as_bytes()).unwrap(),
+        &validation,
+    )
+    .unwrap()
+    .claims
+}
+
+#[tokio::test]
+async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let user: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, admin, status, created_at, updated_at) \
+         VALUES ($1, true, 'active', now(), now()) RETURNING id",
+    )
+    .bind(format!("delegate-{}@example.com", f.unique))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals \
+            (foreign_id, kind, slack_team_id, console_user_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'slack_dm', 'T-delegate', $2, $3, now(), now()) RETURNING id",
+    )
+    .bind(f.name("delegate"))
+    .bind(user)
+    .bind(f.admin)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ('T-delegate', $1, 'general', 'U-bot', now(), now())",
+    )
+    .bind(f.name("channel"))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let token = f.proxy(Some(principal), None, json!({})).await;
+
+    let body = f.sync(&token).await;
+    let claims = decode_sandbox_token(&body["secrets"][0]);
+    assert_eq!(claims["console_delegate"], true);
+    assert!(
+        claims["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("console.delegate"))
+    );
+
+    // The tenant variant carries the same capability set and the same
+    // delegate rule, only bound to `codemode` instead of a proxy.
+    let (status, codemode) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&f.turn_token(principal, None, now())),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{codemode}");
+    let claims = decode_sandbox_token(codemode_sandbox_secret(&codemode));
+    assert_eq!(claims["console_delegate"], true);
+    assert!(
+        claims["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("console.delegate"))
+    );
+}
+
+const CODEMODE_ENDPOINT: &str = "/api/v1/proxy/tenant_config";
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn turn_token(
+    signer: &TurnTokenSigner,
+    principal: i64,
+    requester: Option<i64>,
+    now: i64,
+) -> String {
+    let (token, _) = signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", principal),
+                fallback_principal: None,
+                requester: requester.map(|id| centaur_console_db::oid("prn", id)),
+                thread_key: "slack:T1:C1:1.2".to_owned(),
+                execution_id: "exe_integration".to_owned(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            },
+            now,
+        )
+        .unwrap();
+    token
+}
+
+/// The api-rs token secret in a principal config: the one injected on api-rs
+/// hosts, always last because it is appended after the stored credentials.
+fn codemode_sandbox_secret(body: &Value) -> &Value {
+    body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|secret| secret["rules"][0]["host"] == "api.internal")
+        .expect("a codemode sandbox token")
+}
+
+#[tokio::test]
+async fn tenant_config_serves_a_principal_without_a_proxy() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let principal = f.principal("codemode").await;
+    let own = f
+        .static_secret("codemode-own", "X-Own", "own.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(principal),
+        "static_secret_id",
+        own,
+        DIRECT,
+    )
+    .await;
+
+    let requester = f.principal("codemode-requester").await;
+    let app = f.oauth_app("codemode-always", true).await;
+    let credential = f
+        .broker_credential("codemode-hoisted", Some(app), true)
+        .await;
+    let hoisted = f
+        .wrapper_secret(
+            "codemode-hoisted",
+            credential,
+            credential,
+            "hoisted.example.com",
+        )
+        .await;
+    f.grant(
+        Grantee::Principal(requester),
+        "static_secret_id",
+        hoisted,
+        DIRECT,
+    )
+    .await;
+
+    let token = f.turn_token(principal, None, now());
+    let (status, body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut hosts = secret_hosts(&body);
+    hosts.sort();
+    assert_eq!(hosts, vec!["api.internal", "own.example.com"]);
+    assert!(body["config_hash"].as_str().unwrap().starts_with("sha256:"));
+    // The tenancy contract carries no postgres block, and this config has no
+    // top-level rules.
+    assert!(body.get("postgres").is_none());
+    assert!(body.get("rules").is_none());
+
+    let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
+    assert_eq!(claims["binding"], "codemode");
+    assert_eq!(claims["proxy_id"], "");
+    assert_eq!(claims["sandbox_id"], "codemode");
+    assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        900
+    );
+
+    // The requester comes from the token and contributes only
+    // always-available OAuth wrappers, exactly as on a proxy sync.
+    let requester_token = f.turn_token(principal, Some(requester), now());
+    let (status, with_requester) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&requester_token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{with_requester}");
+    let mut hosts = secret_hosts(&with_requester);
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        vec!["api.internal", "hoisted.example.com", "own.example.com"]
+    );
+    assert_ne!(with_requester["config_hash"], body["config_hash"]);
+}
+
+#[tokio::test]
+async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let user = f.principal("dm-user").await;
+    let user_role = f.role("dm-user-role", user).await;
+    let bot = f.principal("named-bot").await;
+
+    // Enable sessions.read only on the bot principal: it must NOT bleed onto
+    // the user's sub identity, and named-bot DMs must never get console.delegate.
+    sqlx::query("UPDATE principals SET sandbox_sessions_read_enabled = true WHERE id = $1")
+        .bind(bot)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+
+    // Grant Slack channel permissions on user and bot separately to verify union.
+    sqlx::query(
+        "INSERT INTO slack_channel_permissions \
+            (principal_id, channel_id, upload_enabled, download_enabled, history_enabled, created_at, updated_at) \
+         VALUES ($1, 'C-USER', true, false, true, now(), now()), \
+                ($2, 'C-BOT', false, true, true, now(), now())",
+    )
+    .bind(user)
+    .bind(bot)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+
+    // User has a ROLE-priority secret on shared.example.com; bot has a DIRECT-priority
+    // secret on the same host. User (primary tier) must still win over bot (fallback tier).
+    let user_shared = f
+        .static_secret("user-shared", "Authorization", "shared.example.com")
+        .await;
+    f.grant(
+        Grantee::Role(user_role),
+        "static_secret_id",
+        user_shared,
+        ROLE,
+    )
+    .await;
+    let bot_shared = f
+        .static_secret("bot-shared", "Authorization", "shared.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        bot_shared,
+        DIRECT,
+    )
+    .await;
+
+    // Bot-only static secret and bot-only GCP auth both carry over from fallback.
+    let bot_only = f
+        .static_secret("bot-only", "X-Bot", "bot-only.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        bot_only,
+        DIRECT,
+    )
+    .await;
+    let bot_gcp = f.gcp_auth("bot-gcp", "bot-gcp.googleapis.com").await;
+    f.grant(
+        Grantee::Principal(bot),
+        "gcp_auth_secret_id",
+        bot_gcp,
+        DIRECT,
+    )
+    .await;
+
+    // User-only GCP auth on primary works alongside bot-only GCP auth.
+    let user_gcp = f.gcp_auth("user-gcp", "user-gcp.googleapis.com").await;
+    f.grant(
+        Grantee::Principal(user),
+        "gcp_auth_secret_id",
+        user_gcp,
+        DIRECT,
+    )
+    .await;
+
+    let (token, _) = f
+        .turn_signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", user),
+                fallback_principal: Some(centaur_console_db::oid("prn", bot)),
+                requester: None,
+                thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
+                execution_id: "exe_dm_union".to_owned(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let (status, body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Static secrets: shared.example.com appears only once (user's role secret, not bot's direct).
+    let shared_secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rules"][0]["host"] == "shared.example.com")
+        .collect();
+    assert_eq!(shared_secrets.len(), 1, "{shared_secrets:?}");
+    assert_eq!(shared_secrets[0]["source"]["var"], "user-shared");
+
+    let mut hosts = secret_hosts(&body);
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        vec!["api.internal", "bot-only.example.com", "shared.example.com"]
+    );
+
+    // Both user and bot GCP transforms are present.
+    let mut gcp_hosts: Vec<&str> = body["transforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["name"] == "gcp_auth")
+        .filter_map(|t| t["config"]["rules"][0]["host"].as_str())
+        .collect();
+    gcp_hosts.sort();
+    assert_eq!(
+        gcp_hosts,
+        vec!["bot-gcp.googleapis.com", "user-gcp.googleapis.com"]
+    );
+
+    // Slack channels are unioned, while sessions.read (from bot) and
+    // console.delegate are NOT granted on named-bot DM tokens.
+    let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
+    let caps: Vec<&str> = claims["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!caps.contains(&"sessions.read"), "{caps:?}");
+    assert!(!caps.contains(&"console.delegate"), "{caps:?}");
+    assert_eq!(claims["console_delegate"], json!(false));
+    assert_eq!(claims["slack"]["upload_channels"], json!(["C-USER"]));
+    assert_eq!(claims["slack"]["download_channels"], json!(["C-BOT"]));
+    assert_eq!(
+        claims["slack"]["history_channels"],
+        json!(["C-BOT", "C-USER"])
+    );
+}
+
+#[tokio::test]
+async fn fallback_principal_edge_cases_and_owner_only_isolation() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let user = f.principal("edge-user").await;
+    let user_role = f.role("edge-user-role", user).await;
+    let bot = f.principal("edge-bot").await;
+    let bot_role = f.role("edge-bot-role", bot).await;
+
+    // 1. Fallback role grant carries over when non-conflicting.
+    let bot_role_secret = f
+        .static_secret("bot-role-only", "X-Bot-Role", "bot-role.example.com")
+        .await;
+    f.grant(
+        Grantee::Role(bot_role),
+        "static_secret_id",
+        bot_role_secret,
+        ROLE,
+    )
+    .await;
+
+    // 2. Same credential granted to BOTH user (role, priority 0) and bot (direct,
+    //    priority 100) must be deduplicated at tier 1 — so it appears once and
+    //    still suppresses a separate conflicting bot direct secret on the same host.
+    let both_secret = f
+        .static_secret("shared-cred", "Authorization", "both.example.com")
+        .await;
+    f.grant(
+        Grantee::Role(user_role),
+        "static_secret_id",
+        both_secret,
+        ROLE,
+    )
+    .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        both_secret,
+        DIRECT,
+    )
+    .await;
+    let bot_conflicting = f
+        .static_secret("bot-conflicting", "Authorization", "both.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        bot_conflicting,
+        DIRECT + 50,
+    )
+    .await;
+
+    // 3. Owner-only OAuth app granted directly (and via role) to the fallback bot
+    //    must NEVER be exposed to the user.
+    let owner_only_app = f.oauth_app("fallback-owner-only", true).await;
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(owner_only_app)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let owner_cred = f
+        .broker_credential("fallback-owner-cred", Some(owner_only_app), true)
+        .await;
+    let owner_wrapper = f
+        .wrapper_secret(
+            "fallback-owner-wrapper",
+            owner_cred,
+            owner_cred,
+            "owner-only.example.com",
+        )
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        owner_wrapper,
+        DIRECT,
+    )
+    .await;
+    f.grant(
+        Grantee::Role(bot_role),
+        "static_secret_id",
+        owner_wrapper,
+        ROLE,
+    )
+    .await;
+
+    // 4. Cross-tier Postgres DSN conflict: user role DSN (tier 1, priority 0)
+    //    must overwrite bot direct DSN (tier 0, priority 100) for the same
+    //    database, while a non-conflicting bot role DSN still carries over.
+    let user_pg = f.pg_dsn("user-analytics", "analytics", json!([])).await;
+    f.grant(Grantee::Role(user_role), "pg_dsn_secret_id", user_pg, ROLE)
+        .await;
+    let bot_pg = f.pg_dsn("bot-analytics", "analytics", json!([])).await;
+    f.grant(Grantee::Principal(bot), "pg_dsn_secret_id", bot_pg, DIRECT)
+        .await;
+    let bot_only_pg = f.pg_dsn("bot-only-db", "bot_db", json!([])).await;
+    f.grant(
+        Grantee::Role(bot_role),
+        "pg_dsn_secret_id",
+        bot_only_pg,
+        ROLE,
+    )
+    .await;
+
+    // Verify via /codemode/config (static secrets + owner-only exclusion + dedup).
+    let (token, _) = f
+        .turn_signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", user),
+                fallback_principal: Some(centaur_console_db::oid("prn", bot)),
+                requester: None,
+                thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
+                execution_id: "exe_edge".to_owned(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let (status, body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut hosts = secret_hosts(&body);
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        vec!["api.internal", "bot-role.example.com", "both.example.com"],
+        "owner-only fallback secret must be excluded and shared secret deduplicated: {body}"
+    );
+    let both_secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rules"][0]["host"] == "both.example.com")
+        .collect();
+    assert_eq!(both_secrets.len(), 1, "{both_secrets:?}");
+    assert_eq!(both_secrets[0]["source"]["var"], "shared-cred");
+
+    // Verify a normal DM turn WITHOUT fallback_principal receives none of bot's secrets.
+    let plain_token = f.turn_token(user, None, now());
+    let (status, plain_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&plain_token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{plain_body}");
+    let mut plain_hosts = secret_hosts(&plain_body);
+    plain_hosts.sort();
+    assert_eq!(plain_hosts, vec!["api.internal", "both.example.com"]);
+
+    // Verify Postgres DSN cross-tier precedence directly through build_config.
+    let empty = json!([]);
+    let labels = json!({});
+    let subject = centaur_console_db::Subject {
+        principal_id: user,
+        principal: None,
+        console_user_id: None,
+        console_user_email: None,
+        slack_history_channel_ids: &empty,
+        proxy_labels: &labels,
+    };
+    let pg_config = centaur_console_db::build_config(
+        &f.pool,
+        centaur_console_db::SecretValues::Live(&f.state.encryption),
+        &subject,
+        Some(bot),
+        None,
+    )
+    .await
+    .unwrap();
+    let analytics = pg_config
+        .postgres
+        .iter()
+        .find(|entry| entry["database"] == "analytics")
+        .expect("analytics DSN");
+    assert_eq!(analytics["dsn"]["var"], "user-analytics");
+    let bot_db = pg_config
+        .postgres
+        .iter()
+        .find(|entry| entry["database"] == "bot_db")
+        .expect("bot_db DSN");
+    assert_eq!(bot_db["dsn"]["var"], "bot-only-db");
+}
+
+#[tokio::test]
+async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
+    let Some(mut f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let principal = f.principal("codemode-auth").await;
+    let tenant = f.turn_token(principal, None, now());
+
+    // The proxy credential is required and checked in constant time.
+    for token in [None, Some("wrong-sync-token")] {
+        let (status, body) = f.codemode(token, Some(&tenant), json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["message"], "invalid or missing sync token");
+    }
+
+    // A missing, expired, foreign-key, or malformed tenant token is refused.
+    let (private, _) = testing::pair();
+    let other_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+    let other_key = turn_token(&other_signer, principal, None, now());
+    let expired = f.turn_token(principal, None, now() - TTL_SECS - 120);
+    for tenant_token in [
+        None,
+        Some(other_key.as_str()),
+        Some(expired.as_str()),
+        Some("not-a-token"),
+    ] {
+        let (status, body) = f
+            .codemode(Some(CODEMODE_SYNC_TOKEN), tenant_token, json!({}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["message"], "invalid or missing tenant token");
+    }
+
+    // A valid token may name a principal that does not exist.
+    for sub in [
+        centaur_console_db::oid("prn", principal + 1_000_000),
+        "not-an-oid".to_owned(),
+    ] {
+        let (unknown, _) = f
+            .turn_signer
+            .sign(
+                &TurnGrant {
+                    principal: sub,
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: "slack:T1:C1:1.2".to_owned(),
+                    execution_id: "exe_integration".to_owned(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+            )
+            .unwrap();
+        let (status, body) = f
+            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&unknown), json!({}))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["message"], "unknown principal");
+    }
+
+    // Without the environment value the route does not exist.
+    f.state.codemode_sync_token = None;
+    let (status, response) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&tenant), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(response["error"]["message"], "route is not configured");
+}
+
+#[tokio::test]
+async fn tenant_config_answers_hash_only_until_grants_change() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let principal = f.principal("codemode-hash").await;
+    let first = f
+        .static_secret("codemode-first", "X-First", "first.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(principal),
+        "static_secret_id",
+        first,
+        DIRECT,
+    )
+    .await;
+    let token = f.turn_token(principal, None, now());
+
+    let (status, full) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{full}");
+    let hash = full["config_hash"].clone();
+    let (status, unchanged) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&token),
+            json!({ "config_hash": hash }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unchanged}");
+    assert_eq!(unchanged, json!({ "config_hash": hash }));
+
+    // Console bumps the principal's cache version on every grant change.
+    let second = f
+        .static_secret("codemode-second", "X-Second", "second.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(principal),
+        "static_secret_id",
+        second,
+        DIRECT,
+    )
+    .await;
+    f.bump(principal).await;
+    let (status, changed) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&token),
+            json!({ "config_hash": hash }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_ne!(changed["config_hash"], hash);
+    assert_eq!(
+        secret_hosts(&changed),
+        vec!["first.example.com", "second.example.com", "api.internal"]
+    );
+}
+
+#[tokio::test]
+async fn codemode_api_token_is_stable_within_one_window() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let principal = f.principal("codemode-window").await;
+    let token = f.turn_token(principal, None, now());
+    // Two calls can straddle a window boundary; the next pair in the new window
+    // proves the property.
+    for _ in 0..5 {
+        let (status, first) = f
+            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, second) = f
+            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        if first["config_hash"] != second["config_hash"] {
+            continue;
+        }
+        assert_eq!(first["secrets"], second["secrets"]);
+        let claims = decode_sandbox_token(codemode_sandbox_secret(&second));
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            900
+        );
+        return;
+    }
+    panic!("the config hash changed across every pair of calls in one window");
 }
 
 #[tokio::test]

@@ -65,9 +65,43 @@ read a real key from the environment (`CRUNCHBASE_API_KEY`, `SLACK_BOT_TOKEN`).
 `--files-dir` (`$CENTAUR_CODEMODE_FILES_DIR`) turns on the files capability
 (below); without it connectors have no file access.
 
+## Executor
+
+`serve-executor` runs Code Mode for agent turns outside a sandbox (the
+brain's `nanocode` turns). It is one shared pool for every
+principal:
+
+```bash
+centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron-proxy-tenancy:8080
+```
+
+- Every request (`POST /v1/exec {code, cell_id, hand?}`, `/v1/search`, `/v1/load`)
+  needs `Authorization: Bearer <turn token>`, an Ed25519 JWT api-rs mints per
+  turn, verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Nothing runs
+  without one. The token's tool filter decides what a cell, search and load
+  see; its thread and the principal's Console permissions are the calling
+  context.
+- The executor holds no credentials. Every connector request goes through the
+  tenancy iron-proxy (`--egress-proxy`, `CENTAUR_CODEMODE_EGRESS_PROXY`) with
+  the turn token as the tunnel's `Proxy-Authorization`, over clients built
+  per token; iron-proxy applies that principal's credentials. `--ca-file`
+  trusts iron-proxy's MITM CA.
+- Each `/v1/exec` cell receives its own ephemeral temporary directory as
+  `ctx.files` (deleted when the cell completes), so `@requires files`
+  connectors can chain within one cell without persisting or sharing files
+  across cells or principals.
+- When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
+  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each tool
+  call POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
+  (bypassing the egress iron-proxy, because each hand pod has its own sidecar)
+  and returns the hand's `{success, output}`. `tools.hand.pull_file({hand_path, path})`
+  and `tools.hand.push_file({path, hand_path})` stream files directly between
+  the hand's `/files` endpoint and the cell's ephemeral `ctx.files` directory
+  without entering QuickJS. Without `hand`, `tools.hand` does not exist.
+
 ## Packaging
 
-A dedicated slim image, built from `services/codemode/Dockerfile`, runs Code
+A dedicated slim image, built from the `codemode` target of `Dockerfile.rust`, runs Code
 Mode sandboxes and is configured by `codemode.image` /
 `CENTAUR_CODEMODE_IMAGE` (default `centaur-codemode:latest`). It
 contains only the `centaur-codemode` binary at
@@ -85,11 +119,12 @@ A cell is the body of an async function; its return value is the result.
 | Global | Meaning |
 |---|---|
 | `tools.<connector>.<fn>(args)` | Call a connector function; the runtime passes `ctx`. |
+| `tools.hand.<name>(args)` | When a leased hand is attached to the cell, call a tool on that hand (`exec_command`, `write_stdin`, `apply_patch`, etc.) and receive `{success, output}`. Absent when no hand is attached. |
 | `context` | The calling context (sandbox context file, or Console permissions in Code Mode), as connectors see it in `ctx.context`; `null` when there is none. |
 | `console.log`, `setTimeout`, `sleep`, `TextEncoder`/`TextDecoder`, `atob`/`btoa` | As usual; logs are returned. |
 
 Cells get no `fetch` and no module loader: the network is reachable only
-through connectors.
+through connectors (and, when attached, `tools.hand.*`).
 
 ## Security invariants
 
@@ -109,12 +144,18 @@ through connectors.
 5. `invoke` checks every tool against the principal's allowlist; refusals are
    recorded.
 6. Time, memory, call count and call concurrency are bounded per cell,
-   including work done inside connectors.
+   including work done inside connectors and hand calls.
+7. Hand targets (`ExecRequest.hand`) are accepted only on the authenticated
+   executor route, never on unauthenticated sandbox `/exec`. The hand token
+   lives only for that cell, is never logged or exposed to JS, and tool names
+   are validated as safe path segments in Rust before posting. Dropping or
+   timing out a cell drops in-flight hand requests so the hand cancels them.
 
 Deployment invariant: the runner's environment holds no real credentials, only
 configuration (API base URLs, database proxy endpoints) and placeholders that
 iron-proxy swaps on the wire. Connectors read it as `ctx.env`; cells cannot.
-Egress is limited to the principal's iron-proxy.
+Egress is limited to the principal's iron-proxy (and, in `serve-executor` when
+hands are enabled, leased hand pods on `:7070`).
 
 ## Connectors
 
@@ -161,10 +202,12 @@ With `--files-dir`, connectors get `ctx.files`, rooted at that directory: in a
 Centaur sandbox, the agent's workspace. Without it `ctx.files` is `null`.
 Cells never get file access; they pass paths between tools.
 
-- `read`, `readText`, `write`, `stat`. Paths are relative to the root or
+- `read`, `readText`, `write`, `stat`, `pdfInfo`, `pdfText`. Paths are relative to the root or
   absolute inside it, and must stay inside it after symlinks resolve. Writes
   create parent directories and land atomically (temporary file, then
-  rename), so they never follow a symlink at the destination.
+  rename), so they never follow a symlink at the destination. `pdfInfo` and
+  `pdfText` run bounded `pdfinfo`/`pdftotext` (`poppler-utils`) subprocesses
+  on resolved files.
 - `download(url, path, init?)` streams a 2xx body to disk in the host, past the
   10 MiB response limit and without the bytes entering the realm. A non-2xx
   response saves nothing and returns the start of its body.
@@ -254,8 +297,10 @@ ends, so cell spans sit beside the harness's spans for that execution. Without
 the file, a `TRACEPARENT` environment variable is used. `serve` takes the
 `traceparent` header api-rs sends with the MCP tool call. With no parent,
 nothing is exported. `exec` waits up to 3 s (or `OTEL_EXPORTER_OTLP_TIMEOUT`)
-for the export before it exits. Spans never carry code, arguments, results,
-logs or query strings.
+for the export before it exits. By default spans never carry code, arguments,
+results, logs or query strings; setting `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES`
+to a truthy value (`1`, `true`, `yes`, `on`) includes bounded tool arguments on
+`codemode.tool.*` spans.
 
 ## Environment
 
@@ -271,10 +316,12 @@ environment variable.
 | `CENTAUR_CONSOLE_URL` | | none | Console base URL; `serve` uses it for the calling context when there is no context file. |
 | `CENTAUR_CODEMODE_FILES_DIR` | `--files-dir` | none | Turns on the files capability, rooted here. |
 | `CENTAUR_TURN_TRACE_FILE` | | `~/.centaur/turn-trace.json` | Turn trace file `exec` parents its spans on. |
+| `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` | | `false` | Include bounded tool call arguments on `codemode.tool.*` spans. |
 
 ## Limits (hard-coded)
 
-Cell 120 s (busy loops are interrupted), tool call 60 s, 64 MiB heap and 1 MiB
+Cell 10 min (busy loops are interrupted), tool call 5 min (including
+`tools.hand.*`), 64 MiB heap and 1 MiB
 stack per realm (the cell and each running call), 1000 calls and 8 concurrent
 calls per cell, 10 MiB result, 10 MiB per HTTP response, 100 MiB per file
 (read, written, downloaded or sent as a request body). A request may ask for

@@ -78,7 +78,7 @@ jobs:
           set_output migration_order \
             '^crates/centaur-session-sqlx/migrations/' \
             '^crates/centaur-session-sqlx/search-migrations/' \
-            '^services/console/db/migrate/' \
+            '^crates/centaur-console-db/migrations/' \
             '^\.github/scripts/check-migration-order\.sh$' \
             '^\.github/workflows/ci\.yml$'
           set_output rust_checks \
@@ -103,14 +103,13 @@ jobs:
             '^crates/active-record-encryption/' \
             '^crates/centaur-proxy-sync/' \
             '^crates/centaur-console-db/' \
-            '^services/console/' \
             '^\.github/scripts/start-test-postgres\.sh$' \
             '^\.github/workflows/ci\.yml$'
           set_output token_broker_checks \
             '^Cargo\.(toml|lock)$' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-token-broker/' \
-            '^services/console/' \
+            '^crates/centaur-console-db/' \
             '^\.github/scripts/start-test-postgres\.sh$' \
             '^\.github/workflows/ci\.yml$'
           set_output rust_api \
@@ -119,6 +118,7 @@ jobs:
             '^crates/active-record-encryption/' \
             '^crates/centaur-' \
             '^services/api-rs/' \
+            '^services/console/public/' \
             '^contrib/chart/charts/agent-sandbox/crds/' \
             '^\.github/scripts/start-test-postgres\.sh$' \
             '^services/workflow-python/' \
@@ -193,6 +193,8 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_checks == 'true'
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,6 +214,11 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
 
   harness-server-checks:
     name: Harness server tests
@@ -239,6 +246,8 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -326,22 +335,10 @@ jobs:
       - name: Start test database
         run: .github/scripts/start-test-postgres.sh proxy-sync-test-postgres 5432 proxy_sync_test pgvector
 
-      - name: Install Console packages
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libvips libpq-dev
-
-      - uses: ruby/setup-ruby@f9c4492e86def3e644ab32a0ef185eda5b0c20d0 # v1.342.0
-        with:
-          working-directory: services/console
-          bundler-cache: true
-
       # proxy-sync reads Console's tables directly, so its integration tests
-      # run against the schema Console currently ships.
-      - name: Load Console schema
-        working-directory: services/console
-        env:
-          RAILS_ENV: test
-          CENTAUR_CONSOLE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-        run: bin/rails db:prepare
+      # run against the schema api-rs migrates.
+      - name: Migrate Console schema
+        run: cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/proxy_sync_test
 
       - name: Test Console database crate
         env:
@@ -374,40 +371,15 @@ jobs:
       - name: Start test database
         run: .github/scripts/start-test-postgres.sh token-broker-test-postgres 5432 token_broker_test pgvector
 
-      - name: Install Console packages
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libvips libpq-dev
-
-      - uses: ruby/setup-ruby@f9c4492e86def3e644ab32a0ef185eda5b0c20d0 # v1.342.0
-        with:
-          working-directory: services/console
-          bundler-cache: true
-
       # token-broker reads and writes Console's tables directly, so its
-      # integration tests run against the schema Console currently ships.
-      - name: Load Console schema
-        working-directory: services/console
-        env:
-          RAILS_ENV: test
-          CENTAUR_CONSOLE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/token_broker_test
-        run: bin/rails db:prepare
+      # integration tests run against the schema api-rs migrates.
+      - name: Migrate Console schema
+        run: cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/token_broker_test
 
       - name: Test
         env:
           TOKEN_BROKER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/token_broker_test
         run: cargo test --locked -p centaur-token-broker
-
-      # The tests store tokens encrypted by token-broker; Console must read them.
-      - name: Decrypt token-broker's writes with Console
-        working-directory: services/console
-        env:
-          RAILS_ENV: test
-          CENTAUR_CONSOLE_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/token_broker_test
-        run: |
-          bin/rails runner '
-            credentials = BrokerCredential.where.not(access_token: nil).to_a
-            abort "token-broker tests stored no tokens" if credentials.empty?
-            credentials.each { |credential| [credential.access_token, credential.refresh_token] }
-            puts "Console decrypted #{credentials.size} credentials token-broker wrote"'
 
   rust-api:
     name: Rust API tests
@@ -430,6 +402,14 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # api-rs serves the Console from Console's tables, so its Console tests
+      # run against the schema api-rs migrates. template0 keeps the ParadeDB
+      # image's demo extensions out of it.
+      - name: Migrate Console schema
+        run: |
+          docker exec centaur-api-test-postgres createdb -U postgres --template template0 console_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/console_test
+
       - name: Test Absurd SDK
         env:
           ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/absurd_sdk
@@ -444,6 +424,7 @@ jobs:
       - name: Test
         env:
           SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+          CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/console_test
         run: |
           cargo test --locked --workspace \
             --exclude absurd-sdk \
@@ -509,7 +490,7 @@ jobs:
           python-version: "3.11"
 
       # Tool-host integration tests execute real CLIs through uvx.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Sandbox Python tests
         env:
@@ -534,7 +515,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           prune-cache: true
@@ -550,7 +531,7 @@ jobs:
       - name: Workflow definition tests
         run: >-
           uv run --project services/workflow-python --with pytest
-          python -m pytest workflows/tests workflows/slack/tests
+          python -m pytest workflows/tests
 
   tool-tests:
     name: Tool tests
@@ -566,7 +547,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           prune-cache: true
@@ -592,7 +573,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.3"
+          node-version: "24.24.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -618,7 +599,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.3"
+          node-version: "24.24.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -650,7 +631,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.3"
+          node-version: "24.24.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -684,7 +665,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.3"
+          node-version: "24.24.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -718,7 +699,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.3"
+          node-version: "24.24.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -750,7 +731,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24.22.3"
+          node-version: "24.24.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -784,7 +765,7 @@ jobs:
 
   ci-success:
     name: CI success
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-slim
     if: always()
     needs:
       - ci_changes
@@ -805,7 +786,7 @@ jobs:
       - githubbot-checks
       - teamsbot-checks
       - connector-checks
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0

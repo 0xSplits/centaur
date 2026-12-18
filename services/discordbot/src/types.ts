@@ -58,7 +58,8 @@ export type DiscordbotAppendMessagesRequest = {
 };
 
 export type DiscordbotCreateSessionRequest = {
-  harness_type: string;
+  harness_type?: string;
+  default_harness_type?: string;
   metadata: JsonObject;
 };
 
@@ -120,13 +121,6 @@ export type DiscordbotOptions = {
   recoverRenderObligationsOnStart?: boolean;
   state?: StateAdapter;
   stateKeyPrefix?: string;
-  /**
-   * Channel (or thread) ids where a bare "status"/"health" mention gets the
-   * control-plane status reply. Empty/unset disables the fast-path entirely —
-   * the report surfaces cross-platform activity (session titles, requester
-   * names, error snippets), so exposure is an explicit per-channel opt-in.
-   */
-  statusChannelAllowlist?: readonly string[];
   /**
    * Discord delta (mirrors slackbotv2's `triggerBotAllowlist`): bot user ids
    * whose messages may trigger/append despite being bot-authored.
