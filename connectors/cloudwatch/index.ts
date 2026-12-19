@@ -1,9 +1,7 @@
 import type { Ctx, Response } from "../centaur";
 
-// Read-only CloudWatch Logs and CloudWatch (metrics/alarms) calls, sent unsigned:
-// iron-proxy's aws_auth transform re-signs each request with the real read-only
-// IAM keys, so no credentials are needed here. The region is non-secret config
-// from AWS_REGION (default us-east-1).
+// Read-only CloudWatch Logs and CloudWatch (metrics/alarms) calls. The region
+// is non-secret config from AWS_REGION (default us-east-1).
 //
 // Responses are passed through as AWS sends them. CloudWatch Logs answers in AWS
 // JSON 1.1, so its member names are camelCase (`logGroups`, `events`); the
@@ -151,6 +149,12 @@ function region(ctx: Ctx): string {
   return (ctx.env.AWS_REGION || DEFAULT_REGION).trim();
 }
 
+/** iron-proxy reads the inbound SigV4 scope, then replaces the placeholder with its own signature. */
+function proxyAuthorization(region: string, service: "logs" | "monitoring"): string {
+  const date = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+  return `AWS4-HMAC-SHA256 Credential=placeholder/${date}/${region}/${service}/aws4_request, SignedHeaders=host, Signature=${"0".repeat(64)}`;
+}
+
 /** The vendor's own error code and message, from either AWS JSON error shape. */
 function awsError(status: number, body: string): Error {
   let code: string | undefined;
@@ -174,10 +178,12 @@ async function read(res: Response): Promise<any> {
 
 /** CloudWatch Logs: AWS JSON 1.1, POST with X-Amz-Target. */
 async function logs(ctx: Ctx, operation: string, payload: Record<string, unknown>): Promise<any> {
-  const res = await ctx.fetch(`https://logs.${region(ctx)}.amazonaws.com/`, {
+  const awsRegion = region(ctx);
+  const res = await ctx.fetch(`https://logs.${awsRegion}.amazonaws.com/`, {
     method: "POST",
     headers: {
       accept: "application/json",
+      authorization: proxyAuthorization(awsRegion, "logs"),
       "content-type": "application/x-amz-json-1.1",
       "x-amz-target": `${LOGS_TARGET}.${operation}`,
     },
@@ -192,10 +198,12 @@ async function monitoring(
   operation: string,
   payload: Record<string, unknown>,
 ): Promise<any> {
-  const res = await ctx.fetch(`https://monitoring.${region(ctx)}.amazonaws.com/`, {
+  const awsRegion = region(ctx);
+  const res = await ctx.fetch(`https://monitoring.${awsRegion}.amazonaws.com/`, {
     method: "POST",
     headers: {
       accept: "application/json",
+      authorization: proxyAuthorization(awsRegion, "monitoring"),
       "content-type": "application/x-amz-json-1.0",
       "x-amz-target": `${MONITORING_TARGET}.${operation}`,
       "x-amzn-query-mode": "true",
