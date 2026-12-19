@@ -28,6 +28,7 @@ use crate::AppState;
 /// the ordinary api-rs routes.
 const API_RS_PREFIXES: &[&str] = &[
     "/api/session",
+    "/api/status",
     "/api/sandboxes",
     "/api/hands",
     "/api/slack",
