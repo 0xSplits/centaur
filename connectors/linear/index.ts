@@ -151,11 +151,19 @@ export interface Comment {
   [field: string]: unknown;
 }
 
-/** One issue with its comments, parent and sub-issues. */
+export interface Blocker {
+  identifier: string;
+  url: string;
+  state: { name: string; type: string };
+}
+
+/** One issue with its comments, parent, sub-issues and incoming blockers. */
 export interface IssueDetail extends Issue {
   comments?: LinearConnection<Comment>;
   parent?: IssueSummary | null;
   children?: LinearConnection<IssueSummary>;
+  /** Includes completed blockers. Null means incomplete, not clear. */
+  blockers: Blocker[] | null;
 }
 
 export interface IssueRelation {
@@ -388,7 +396,7 @@ const ISSUES_QUERY = `
 `;
 
 const ISSUE_QUERY = `
-  query Issue($id: String!) {
+  query Issue($id: String!, $withBlockers: Boolean! = false) {
     issue(id: $id) {
       id identifier title description priority priorityLabel
       state { id name color }
@@ -401,6 +409,10 @@ const ISSUE_QUERY = `
       comments { nodes { id body user { name } createdAt } }
       parent { id identifier title }
       children { nodes { id identifier title state { name } } }
+      inverseRelations(first: ${DEFAULT_PAGE_SIZE}) @include(if: $withBlockers) {
+        nodes { type issue { identifier url state { name type } } }
+        pageInfo { hasNextPage }
+      }
       dueDate createdAt updatedAt url
     }
   }
@@ -813,14 +825,29 @@ export async function issues(
   return { issues: items };
 }
 
+/** Only the source issue of an incoming `blocks` relation is a prerequisite. */
+function incomingBlockers(relations: LinearConnection<{ type: string; issue: Blocker }> | null): Blocker[] | null {
+  if (relations?.pageInfo?.hasNextPage !== false || !Array.isArray(relations.nodes)) return null;
+  const blockers: Blocker[] = [];
+  for (const relation of relations.nodes) {
+    if (!relation?.type) return null;
+    if (relation.type !== "blocks") continue;
+    const source = relation.issue;
+    if (!source?.identifier || !source.url || !source.state?.name || !source.state.type) return null;
+    blockers.push(source);
+  }
+  return blockers;
+}
+
 /**
  * One issue by id (UUID) or identifier (`ENG-123`, from a Linear URL or a mention), with comments,
- * parent and sub-issues.
+ * parent, sub-issues and incoming blockers. `blockers: null` means incomplete; only `[]` means none.
  */
 export async function issue(args: { id: string }, ctx: Ctx): Promise<{ issue: IssueDetail }> {
-  const found = (await gql(ctx, ISSUE_QUERY, { id: args.id.trim() })).issue;
+  const found = (await gql(ctx, ISSUE_QUERY, { id: args.id.trim(), withBlockers: true })).issue;
   if (!found) throw new Error(`Linear issue ${JSON.stringify(args.id)} not found`);
-  return { issue: found };
+  const { inverseRelations, ...detail } = found;
+  return { issue: { ...detail, blockers: incomingBlockers(inverseRelations) } };
 }
 
 /** A Linear-hosted asset saved under the files root. */
@@ -1048,8 +1075,8 @@ export async function update_issue(
     throw new Error("milestone and clear_milestone are mutually exclusive");
   }
   const input: Variables = {};
-  let current: IssueDetail | undefined;
-  const load_current = async (): Promise<IssueDetail> => {
+  let current: Issue | undefined;
+  const load_current = async (): Promise<Issue> => {
     const loaded = current;
     if (loaded) return loaded;
     const found = (await gql(ctx, ISSUE_QUERY, { id: args.id.trim() })).issue;
