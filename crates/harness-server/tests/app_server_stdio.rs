@@ -1974,6 +1974,9 @@ impl BridgeProcess {
             "CENTAUR_OVERLAY_REPO_DIRS",
             "CODEX_MODEL",
             "CODEX_MODEL_PROVIDER",
+            "CODEX_USAGE_LIMIT_FALLBACK_MODEL",
+            "CODEX_USAGE_LIMIT_FALLBACK_PROVIDER",
+            "CODEX_USAGE_LIMIT_RETRY_AFTER_SECS",
             "FAKE_CODEX_TURN_DELAY",
             "FAKE_CODEX_WAIT_FOR_STEER",
             "OPENROUTER_MODEL",
@@ -3416,6 +3419,591 @@ fn fake_codex_blocks_mode_fails_disconnected_turn_without_replay_then_resumes() 
     assert_eq!(prompts, ["first", "die mid turn", "after restart"]);
     let _ = std::fs::remove_file(fake_codex);
     let _ = std::fs::remove_file(log);
+}
+
+/// How a test sets up the harness in front of the capped fake app-server.
+struct CappedFake<'a> {
+    /// Whether `metered` is configured as the usage-limit fallback.
+    fallback: bool,
+    retry_after_secs: u64,
+    default_provider: &'a str,
+    default_model: Option<&'a str>,
+}
+
+impl Default for CappedFake<'_> {
+    fn default() -> Self {
+        Self {
+            fallback: true,
+            retry_after_secs: NO_RETRY,
+            default_provider: "capped",
+            default_model: Some("capped-model"),
+        }
+    }
+}
+
+/// Long enough that a test never sees the capped provider tried again.
+const NO_RETRY: u64 = 3600;
+/// Every turn after a fallback tries the capped provider again.
+const RETRY_EVERY_TURN: u64 = 0;
+
+/// A harness on a fake app-server whose `capped` provider is out of usage for
+/// as long as `<log>.capped` exists.
+///
+/// A capped turn ends the way Codex ends one: the user's message is recorded,
+/// the thread reports a system error, and the turn fails with
+/// `usageLimitExceeded`. The prompt can vary that: `work before the cap`
+/// streams part of an answer first, `slow cap` takes a second to reach the
+/// limit, and `never closes` leaves out the `turn/completed` that follows the
+/// failure. Every thread gets its own id (`thread-1`, `thread-2`, ...) and
+/// reads back as one exchange naming it, so a test can follow a conversation
+/// from thread to thread. `thread/read` fails while `<log>.unreadable` exists.
+fn spawn_fake_codex_with_capped_provider(
+    name: &str,
+    options: CappedFake<'_>,
+) -> (BridgeProcess, PathBuf, PathBuf) {
+    let fake_codex = temp_path(&format!("{name}.sh"));
+    let log = temp_path(&format!("{name}-requests.jsonl"));
+    let script = fake_codex_app_server_script(&log).replace(
+        "request_id() {",
+        "printf '%s\\n' \"$*\" >> \"$log.args\"\n\nrequest_id() {",
+    );
+    write_executable(&fake_codex, script);
+    track_fake_codex_thread_providers(&fake_codex);
+    let script = std::fs::read_to_string(&fake_codex).unwrap();
+
+    // Each launch starts at most one thread, so the launch count names it.
+    let one_thread_id = r#"{"id":%s,"result":{"thread":{"id":"thread-1"},"modelProvider":"%s"}}\n' "$id" "$provider""#;
+    let own_thread_id = r#"{"id":%s,"result":{"thread":{"id":"thread-%s"},"model":"%s","modelProvider":"%s"}}\n' "$id" "$(wc -l < "$log.args" | tr -d ' ')" "${model:-$provider-default}" "$provider""#;
+    let thread_start = "    *'\"method\":\"thread/start\"'*)\n";
+    let history = r#"    *'"method":"thread/read"'*)
+      id=$(request_id "$line")
+      tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      if [ -e "$log.unreadable" ]; then
+        printf '{"id":%s,"error":{"code":-32600,"message":"thread not loaded"}}\n' "$id"
+      else
+        printf '{"id":%s,"result":{"thread":{"id":"%s","turns":[{"id":"turn-1","status":"completed","items":[{"type":"userMessage","id":"u","content":[{"type":"text","text":"asked on %s"}]},{"type":"agentMessage","id":"a","text":"answered on %s"}]}]}}}\n' "$id" "$tid" "$tid" "$tid"
+      fi
+      ;;
+    *'"method":"thread/inject_items"'*|*'"method":"turn/interrupt"'*)
+      id=$(request_id "$line")
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+"#;
+    let requested_model =
+        r#"      model=$(printf '%s' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')"#;
+    let turn_start = "    *'\"method\":\"turn/start\"'*)\n";
+    let capped_turn = r#"      tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      case "$*" in *'model_provider="capped"'*) capped=1;; *) capped=;; esac
+      if [ -n "$capped" ] && [ -e "$log.capped" ]; then
+        id=$(request_id "$line")
+        scope='"threadId":"'"$tid"'","turnId":"turn-capped"'
+        limit='{"message":"Usage limit reached.","codexErrorInfo":"usageLimitExceeded","additionalDetails":null}'
+        printf '{"id":%s,"result":{"turn":{"id":"turn-capped"}}}\n' "$id"
+        printf '%s\n' '{"method":"turn/started","params":{"threadId":"'"$tid"'","turn":{"id":"turn-capped","items":[],"status":"inProgress","error":null}}}'
+        printf '%s\n' '{"method":"item/completed","params":{'"$scope"',"item":{"type":"userMessage","id":"user-1","content":[]}}}'
+        case "$line" in
+          *'work before the cap'*)
+            printf '%s\n' '{"method":"item/agentMessage/delta","params":{'"$scope"',"itemId":"partial-1","delta":"partial, "}}'
+            ;;
+          *'slow cap'*) sleep 1;;
+        esac
+        printf '%s\n' '{"method":"thread/status/changed","params":{"threadId":"'"$tid"'","status":{"type":"systemError"}}}'
+        printf '%s\n' '{"method":"error","params":{"error":'"$limit"',"willRetry":false,'"$scope"'}}'
+        case "$line" in *'never closes'*) continue;; esac
+        printf '%s\n' '{"method":"turn/completed","params":{"threadId":"'"$tid"'","turn":{"id":"turn-capped","items":[],"status":"failed","error":'"$limit"'}}}'
+        continue
+      fi
+"#;
+    for anchor in [one_thread_id, thread_start, turn_start] {
+        assert_eq!(script.matches(anchor).count(), 1, "{anchor}");
+    }
+    let script = script
+        .replace(one_thread_id, own_thread_id)
+        .replace(
+            thread_start,
+            &format!("{history}{thread_start}{requested_model}\n"),
+        )
+        .replace(turn_start, &format!("{turn_start}{capped_turn}"));
+    write_executable(&fake_codex, script);
+    std::fs::write(format!("{}.capped", log.display()), "").unwrap();
+
+    let retry_after_secs = options.retry_after_secs.to_string();
+    let mut envs = vec![
+        ("CODEX_MODEL_PROVIDER", options.default_provider),
+        (
+            "CODEX_USAGE_LIMIT_RETRY_AFTER_SECS",
+            retry_after_secs.as_str(),
+        ),
+    ];
+    if let Some(model) = options.default_model {
+        envs.push(("CODEX_MODEL", model));
+    }
+    if options.fallback {
+        envs.push(("CODEX_USAGE_LIMIT_FALLBACK_PROVIDER", "metered"));
+        envs.push(("CODEX_USAGE_LIMIT_FALLBACK_MODEL", "metered-model"));
+    }
+    let bridge = BridgeProcess::spawn_harness_blocks_envs(
+        Harness::Codex,
+        None,
+        Some(("CODEX_BIN", fake_codex.to_str().unwrap())),
+        &envs,
+    );
+    (bridge, fake_codex, log)
+}
+
+fn lift_fake_codex_cap(log: &Path) {
+    std::fs::remove_file(format!("{}.capped", log.display())).unwrap();
+}
+
+/// The provider each fake app-server was launched on, in launch order.
+fn fake_codex_launch_providers(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(format!("{}.args", log.display()))
+        .unwrap()
+        .lines()
+        .map(|args| {
+            let (_, provider) = args.split_once("model_provider=").unwrap();
+            provider.trim_matches('"').to_owned()
+        })
+        .collect()
+}
+
+/// What the fallback provider is sent in place of the user's message.
+const CONTINUE: &str = "<continue>";
+
+/// `(threadId, model, input text)` of each `turn/start`, in order, with the
+/// harness's own prompt to finish a turn shown as [`CONTINUE`].
+fn fake_codex_turn_starts(log: &Path) -> Vec<(String, String, String)> {
+    read_requests(log)
+        .iter()
+        .filter(|request| request["method"] == "turn/start")
+        .map(|request| {
+            let params = &request["params"];
+            let field = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+            let text = field(&params["input"][0]["text"]);
+            (
+                field(&params["threadId"]),
+                field(&params["model"]),
+                if text.starts_with("[Automated note from the system") {
+                    CONTINUE.to_owned()
+                } else {
+                    text
+                },
+            )
+        })
+        .collect()
+}
+
+fn turn_start(thread_id: &str, model: &str, text: &str) -> (String, String, String) {
+    (thread_id.to_owned(), model.to_owned(), text.to_owned())
+}
+
+/// The text of each message a `thread/inject_items` request carried over.
+fn carried_texts(inject: &Value) -> Vec<&str> {
+    inject["params"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["content"][0]["text"].as_str().unwrap())
+        .collect()
+}
+
+fn remove_fake_codex_files(fake_codex: &Path, log: &Path) {
+    let _ = std::fs::remove_file(fake_codex);
+    for suffix in ["", ".args", ".capped", ".unreadable"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", log.display()));
+    }
+}
+
+/// The turn completes for the client with no sign that an attempt failed.
+fn assert_no_failure_reached_the_client(turn: &TurnCapture) {
+    assert_completed_turn(turn);
+    for method in ["error", "thread/status/changed"] {
+        assert!(
+            !turn.methods.contains(&method.to_string()),
+            "{method} reached the client: {:?}",
+            turn.methods
+        );
+    }
+}
+
+#[test]
+fn fake_codex_blocks_mode_finishes_a_turn_on_the_fallback_when_usage_runs_out() {
+    let (mut bridge, fake_codex, log) =
+        spawn_fake_codex_with_capped_provider("fake-usage-limit", CappedFake::default());
+    let user_line = |text: &str, client_id: &str| {
+        json!({
+            "type": "user",
+            "client_user_message_id": client_id,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        })
+    };
+    let first = bridge.run_blocks_user_line(user_line("first", "msg-1"), Duration::from_secs(10));
+    assert_no_failure_reached_the_client(&first);
+    assert_eq!(first.text_from_deltas, "codex blocks");
+    // The provider is usable again, but the thread stays on the fallback
+    // until the retry delay has passed.
+    lift_fake_codex_cap(&log);
+    assert_completed_turn(
+        &bridge.run_blocks_user_line(user_line("second", "msg-2"), Duration::from_secs(10)),
+    );
+    bridge.finish_successfully();
+
+    assert_eq!(fake_codex_launch_providers(&log), ["capped", "metered"]);
+    assert_eq!(
+        fake_codex_turn_starts(&log),
+        [
+            turn_start("thread-1", "capped-model", "first"),
+            // The conversation carried over already holds the user's message,
+            // so the fallback is asked to finish the turn, not sent it again.
+            turn_start("thread-2", "metered-model", CONTINUE),
+            turn_start("thread-2", "metered-model", "second"),
+        ]
+    );
+    let requests = read_requests(&log);
+    let client_ids: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"] == "turn/start")
+        .map(|request| request["params"]["clientUserMessageId"].as_str())
+        .collect();
+    assert_eq!(client_ids, [Some("msg-1"), None, Some("msg-2")]);
+
+    // The move reads the old thread and seeds a new one on the fallback with
+    // plain messages. It does not fork: the fallback would be sent reasoning
+    // only the limited provider can read.
+    let moved: Vec<_> = requests
+        .iter()
+        .skip_while(|request| request["method"] != "thread/read")
+        .take(3)
+        .collect();
+    assert_eq!(moved[0]["params"]["threadId"], "thread-1");
+    assert_eq!(moved[0]["params"]["includeTurns"], true);
+    assert_eq!(moved[1]["method"], "thread/start");
+    assert_eq!(moved[1]["params"]["modelProvider"], "metered");
+    assert_eq!(moved[1]["params"]["model"], "metered-model");
+    assert_eq!(moved[2]["method"], "thread/inject_items");
+    assert_eq!(moved[2]["params"]["threadId"], "thread-2");
+    assert_eq!(
+        moved[2]["params"]["items"],
+        json!([
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "asked on thread-1"}]},
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "answered on thread-1"}]},
+        ])
+    );
+    assert_eq!(count_method(&requests, "thread/fork"), 0);
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_keeps_output_streamed_before_usage_ran_out() {
+    let (mut bridge, fake_codex, log) =
+        spawn_fake_codex_with_capped_provider("fake-usage-limit-mid-turn", CappedFake::default());
+    let turn = bridge.run_blocks_user_turn("work before the cap", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    // The client gets the capped provider's partial answer, then the
+    // fallback's.
+    assert_no_failure_reached_the_client(&turn);
+    assert_eq!(turn.text_from_deltas, "partial, codex blocks");
+    assert_eq!(
+        fake_codex_turn_starts(&log),
+        [
+            turn_start("thread-1", "capped-model", "work before the cap"),
+            turn_start("thread-2", "metered-model", CONTINUE),
+        ]
+    );
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_returns_from_the_fallback_once_the_limit_may_have_lifted() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-return",
+        CappedFake {
+            retry_after_secs: RETRY_EVERY_TURN,
+            ..CappedFake::default()
+        },
+    );
+    for text in ["falls back", "still capped"] {
+        let turn = bridge.run_blocks_user_turn(text, Duration::from_secs(10));
+        assert_no_failure_reached_the_client(&turn);
+    }
+    lift_fake_codex_cap(&log);
+    for text in ["back on capped", "stays on capped"] {
+        assert_completed_turn(&bridge.run_blocks_user_turn(text, Duration::from_secs(10)));
+    }
+    bridge.finish_successfully();
+
+    assert_eq!(
+        fake_codex_launch_providers(&log),
+        ["capped", "metered", "capped", "metered", "capped"]
+    );
+    assert_eq!(
+        fake_codex_turn_starts(&log),
+        [
+            turn_start("thread-1", "capped-model", "falls back"),
+            turn_start("thread-2", "metered-model", CONTINUE),
+            turn_start("thread-3", "capped-model", "still capped"),
+            turn_start("thread-4", "metered-model", CONTINUE),
+            turn_start("thread-5", "capped-model", "back on capped"),
+            turn_start("thread-5", "capped-model", "stays on capped"),
+        ]
+    );
+    // Each move carries everything said so far: what earlier moves carried,
+    // then the turns of the thread being left.
+    let requests = read_requests(&log);
+    let last_move = requests
+        .iter()
+        .rfind(|request| request["method"] == "thread/inject_items")
+        .unwrap();
+    assert_eq!(last_move["params"]["threadId"], "thread-5");
+    assert_eq!(
+        carried_texts(last_move),
+        [
+            "asked on thread-1",
+            "answered on thread-1",
+            "asked on thread-2",
+            "answered on thread-2",
+            "asked on thread-3",
+            "answered on thread-3",
+            "asked on thread-4",
+            "answered on thread-4",
+        ]
+    );
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_returns_to_the_model_the_thread_was_running() {
+    // No model is configured, so the thread runs the capped provider's own
+    // default. The fallback's model must not follow the thread back.
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-default-model",
+        CappedFake {
+            retry_after_secs: RETRY_EVERY_TURN,
+            default_model: None,
+            ..CappedFake::default()
+        },
+    );
+    assert_completed_turn(&bridge.run_blocks_user_turn("falls back", Duration::from_secs(10)));
+    lift_fake_codex_cap(&log);
+    assert_completed_turn(&bridge.run_blocks_user_turn("back", Duration::from_secs(10)));
+    bridge.finish_successfully();
+
+    assert_eq!(
+        fake_codex_turn_starts(&log),
+        [
+            turn_start("thread-1", "", "falls back"),
+            turn_start("thread-2", "metered-model", CONTINUE),
+            turn_start("thread-3", "capped-default", "back"),
+        ]
+    );
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_keeps_a_limited_threads_own_route_when_messages_repeat_its_model() {
+    // A message that names the model the thread already runs chooses nothing
+    // new, even though the thread now sits on the fallback's model. Read as a
+    // new choice, it would send the thread to the deployment's default.
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-repeated-model",
+        CappedFake {
+            default_provider: "elsewhere",
+            default_model: None,
+            ..CappedFake::default()
+        },
+    );
+    let user_line = |provider: Option<&str>| {
+        let mut line = json!({
+            "type": "user", "model": "pinned-model",
+            "message": {"role": "user", "content": [{"type": "text", "text": "continue"}]},
+        });
+        if let Some(provider) = provider {
+            line["provider"] = json!(provider);
+        }
+        line
+    };
+    for provider in [Some("capped"), None, None] {
+        let turn = bridge.run_blocks_user_line(user_line(provider), Duration::from_secs(10));
+        assert_no_failure_reached_the_client(&turn);
+    }
+    bridge.finish_successfully();
+
+    assert_eq!(fake_codex_launch_providers(&log), ["capped", "metered"]);
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_retries_a_move_back_that_failed() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-failed-move",
+        CappedFake {
+            retry_after_secs: RETRY_EVERY_TURN,
+            ..CappedFake::default()
+        },
+    );
+    assert_completed_turn(&bridge.run_blocks_user_turn("falls back", Duration::from_secs(10)));
+    lift_fake_codex_cap(&log);
+
+    // The move back cannot read the thread it is leaving, so the turn fails.
+    let unreadable = format!("{}.unreadable", log.display());
+    std::fs::write(&unreadable, "").unwrap();
+    bridge.send(json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": "move fails"}]},
+    }));
+    let failure = bridge.read_json_allowing_error(Instant::now() + Duration::from_secs(10));
+    assert_eq!(failure["method"], "error", "{failure}");
+    std::fs::remove_file(&unreadable).unwrap();
+
+    // The conversation is still headed back to its own provider, and what it
+    // carries is not doubled by the failed attempt.
+    assert_completed_turn(&bridge.run_blocks_user_turn("moves back", Duration::from_secs(10)));
+    bridge.finish_successfully();
+
+    assert_eq!(
+        fake_codex_turn_starts(&log).last().unwrap(),
+        &turn_start("thread-4", "capped-model", "moves back")
+    );
+    let requests = read_requests(&log);
+    let last_move = requests
+        .iter()
+        .rfind(|request| request["method"] == "thread/inject_items")
+        .unwrap();
+    assert_eq!(
+        carried_texts(last_move),
+        [
+            "asked on thread-1",
+            "answered on thread-1",
+            "asked on thread-2",
+            "answered on thread-2",
+        ]
+    );
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_stays_on_its_own_provider_once_a_turn_gets_through() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-settled",
+        CappedFake {
+            retry_after_secs: 1,
+            ..CappedFake::default()
+        },
+    );
+    assert_completed_turn(&bridge.run_blocks_user_turn("falls back", Duration::from_secs(10)));
+    lift_fake_codex_cap(&log);
+    thread::sleep(Duration::from_millis(1200));
+    assert_completed_turn(&bridge.run_blocks_user_turn("moves back", Duration::from_secs(10)));
+    // The retry delay has not passed again, but the limit is over: the thread
+    // is not sent back to the fallback to wait it out.
+    assert_completed_turn(&bridge.run_blocks_user_turn("stays", Duration::from_secs(10)));
+    bridge.finish_successfully();
+
+    assert_eq!(
+        fake_codex_launch_providers(&log),
+        ["capped", "metered", "capped"]
+    );
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_falls_back_when_the_limited_turn_is_never_closed() {
+    let (mut bridge, fake_codex, log) =
+        spawn_fake_codex_with_capped_provider("fake-usage-limit-unclosed", CappedFake::default());
+    // The harness waits briefly for the failed turn to close, then moves on.
+    let turn = bridge.run_blocks_user_turn("never closes", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_no_failure_reached_the_client(&turn);
+    assert_eq!(fake_codex_launch_providers(&log), ["capped", "metered"]);
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_does_not_finish_an_interrupted_turn_on_the_fallback() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-interrupted",
+        CappedFake::default(),
+    );
+    bridge.send(json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": "slow cap"}]},
+    }));
+    bridge.send(json!({ "type": "interrupt" }));
+    // The interrupt is on its way to the turn when the limit ends it. The
+    // client asked for the turn to stop, so it gets the failure, not a turn
+    // carried on elsewhere.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        let value = bridge.read_json_allowing_error(deadline);
+        assert_ne!(value["method"], "turn/completed", "{value}");
+        if value["method"] == "error" {
+            break value;
+        }
+    };
+    assert_eq!(
+        error["params"]["error"]["codexErrorInfo"],
+        "usageLimitExceeded"
+    );
+    // The fake logs the interrupt once it has finished failing the turn.
+    while count_method(&read_requests(&log), "turn/interrupt") == 0 {
+        assert!(Instant::now() < deadline, "the turn was never interrupted");
+        thread::sleep(Duration::from_millis(10));
+    }
+    bridge.finish_successfully();
+
+    assert_eq!(fake_codex_launch_providers(&log), ["capped"]);
+    remove_fake_codex_files(&fake_codex, &log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_fails_the_turn_on_a_usage_limit_without_a_fallback() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_with_capped_provider(
+        "fake-usage-limit-no-fallback",
+        CappedFake {
+            fallback: false,
+            ..CappedFake::default()
+        },
+    );
+    bridge.send(json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": "first"}]},
+    }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut methods = Vec::new();
+    let error = loop {
+        let value = bridge.read_json_allowing_error(deadline);
+        let method = value["method"].as_str().unwrap().to_owned();
+        assert_ne!(method, "turn/completed", "{value}");
+        methods.push(method);
+        if value["method"] == "error" {
+            break value;
+        }
+    };
+    assert_eq!(
+        error["params"]["error"]["codexErrorInfo"],
+        "usageLimitExceeded"
+    );
+    assert_eq!(error["params"]["willRetry"], false);
+    // With no fallback nothing is held back: the status reaches the client as
+    // Codex sent it, ahead of the failure.
+    assert_eq!(
+        methods[methods.len() - 2..],
+        ["thread/status/changed", "error"]
+    );
+
+    // The provider is not avoided afterwards: the next turn runs on it again.
+    lift_fake_codex_cap(&log);
+    assert_completed_turn(&bridge.run_blocks_user_turn("second", Duration::from_secs(10)));
+    bridge.finish_successfully();
+    assert_eq!(fake_codex_launch_providers(&log), ["capped"]);
+    let requests = read_requests(&log);
+    assert_eq!(count_method(&requests, "thread/read"), 0);
+    assert_eq!(count_method(&requests, "thread/start"), 1);
+    remove_fake_codex_files(&fake_codex, &log);
 }
 
 fn fake_codex_app_server_script(log_path: &Path) -> String {

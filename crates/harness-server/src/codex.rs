@@ -8,11 +8,12 @@ use std::sync::{
     mpsc::{self, Receiver, RecvTimeoutError},
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use self::citations::CodexCitationFilter;
+use self::usage_limit::{Route, UsageLimitFallback};
 use crate::otel::{TurnStatus as TelemetryTurnStatus, TurnTelemetry};
 use crate::protocol::UserInput;
 use crate::server::{
@@ -21,7 +22,9 @@ use crate::server::{
 };
 use crate::{AppServerRuntime, HarnessServerError, Result};
 
+mod carry_over;
 mod citations;
+mod usage_limit;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CodexHarnessServer {
@@ -138,6 +141,11 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
     let mut thread_model: Option<String> = None;
     // A provider change requires a fresh app-server to resume the persisted thread.
     let mut thread_provider: Option<String> = None;
+    let mut usage_limit_fallback = UsageLimitFallback::from_env();
+    // Earlier turns that a usage-limit move carried onto the current thread as
+    // plain messages. Codex does not list them when the thread is read, so the
+    // next move needs them from here.
+    let mut carried_history: Vec<Value> = Vec::new();
     let (command_tx, command_rx) = mpsc::channel();
     let (active_turn_tx, active_turn_rx) = mpsc::channel();
     let turn_active = Arc::new(AtomicBool::new(false));
@@ -231,28 +239,51 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                     .as_deref()
                     .map(str::trim)
                     .filter(|provider| !provider.is_empty());
+                // A thread kept on the fallback provider by a usage limit is
+                // still resolved as if it sat on its own route, so the
+                // fallback's model and provider never become its pins.
+                let (pinned_model, pinned_provider) = match usage_limit_fallback.limited_route() {
+                    Some(own) => (own.model.clone(), Some(own.provider.clone())),
+                    None => (thread_model.clone(), thread_provider.clone()),
+                };
                 // A new model without a provider takes that model's default
                 // route; this is the only place the default is resolved.
                 let model_changed = model
                     .as_deref()
-                    .is_some_and(|model| thread_model.as_deref() != Some(model));
-                let model = model
-                    .or_else(|| thread_model.clone())
-                    .or_else(|| config.default_model());
-                let model_provider = match (requested_provider, thread_provider.as_deref()) {
-                    (None, Some(pinned)) if !model_changed => pinned.to_owned(),
+                    .is_some_and(|model| pinned_model.as_deref() != Some(model));
+                let model = model.or(pinned_model).or_else(|| config.default_model());
+                let model_provider = match (requested_provider, pinned_provider) {
+                    (None, Some(pinned)) if !model_changed => pinned,
                     _ => config.model_provider_for(requested_provider, model.as_deref()),
                 };
+                let route = usage_limit_fallback.route_turn(
+                    Route {
+                        model,
+                        provider: model_provider,
+                    },
+                    Instant::now(),
+                );
                 let mut telemetry = TurnTelemetry::new(
                     Some(&trace_context),
                     crate::HarnessKind::Codex,
-                    model.clone().unwrap_or_default(),
-                    model_provider.clone(),
+                    route.model.clone().unwrap_or_default(),
+                    route.provider.clone(),
                     "",
                     usage_span_input_value(&input),
                 );
                 turn_active.store(true, Ordering::SeqCst);
-                let result = (|| -> Result<()> {
+                // One attempt at the turn on `route`. `Some(fallback)` means the
+                // provider's usage limit ended the attempt, and the turn is to
+                // be finished on `fallback`.
+                let mut run_turn_on = |route: &Route,
+                                       input: &[UserInput],
+                                       client_user_message_id: Option<&str>|
+                 -> Result<Option<Route>> {
+                    let Route {
+                        model,
+                        provider: model_provider,
+                    } = route.clone();
+                    telemetry.set_model_provider(&model_provider);
                     let switching_provider = thread_provider
                         .as_deref()
                         .is_some_and(|pinned| pinned != model_provider);
@@ -286,7 +317,25 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                             // Codex 0.166+ rejects resuming a thread on a provider
                             // other than its saved one, so a provider switch forks
                             // the conversation, history included, onto the new one.
-                            let open = if switching_provider {
+                            // A switch made for a usage limit cannot fork: the two
+                            // providers refuse each other's reasoning, so the
+                            // conversation is carried over as plain messages.
+                            let moved_by_usage_limit = switching_provider
+                                && usage_limit_fallback.limited_route().is_some();
+                            let mut carried = Vec::new();
+                            if moved_by_usage_limit {
+                                let thread = read_thread(
+                                    &mut child,
+                                    &mut stdout,
+                                    &mut request_id,
+                                    &resume_id,
+                                    traceparent.as_deref(),
+                                )?;
+                                carried = carry_over::carry(&carried_history, &thread);
+                            }
+                            let open = if moved_by_usage_limit {
+                                OpenThread::CarryOver(&carried)
+                            } else if switching_provider {
                                 OpenThread::Fork(&resume_id)
                             } else {
                                 OpenThread::Resume(&resume_id)
@@ -309,6 +358,9 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                                 thread_id = Some(resumed.id);
                                 thread_provider = Some(model_provider.clone());
                                 thread_model = resumed.model;
+                                if moved_by_usage_limit {
+                                    carried_history = carried;
+                                }
                             } else if resumed.id != resume_id {
                                 return Err(HarnessServerError::Protocol(
                                     "Codex app-server resumed a different thread".to_owned(),
@@ -327,11 +379,27 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                         input,
                         client_user_message_id,
                         (model, model_provider),
-                        reasoning,
+                        reasoning.as_deref(),
+                        &mut usage_limit_fallback,
                         &active_turn_rx,
                         traceparent.as_deref(),
                         &mut telemetry,
                     )
+                };
+                let result = (|| -> Result<()> {
+                    let Some(fallback) =
+                        run_turn_on(&route, &input, client_user_message_id.as_deref())?
+                    else {
+                        return Ok(());
+                    };
+                    eprintln!(
+                        "Codex provider `{}` reached its usage limit; finishing the turn on `{}`",
+                        route.provider, fallback.provider
+                    );
+                    // The fallback has no fallback of its own, so this attempt
+                    // is the last. Its prompt is the harness's, not the
+                    // client's, so it carries no client message id.
+                    run_turn_on(&fallback, &usage_limit::continue_input(&input), None).map(drop)
                 })();
                 telemetry.finish(if result.is_ok() {
                     TelemetryTurnStatus::Completed
@@ -418,6 +486,9 @@ fn initialize_codex<W: Write>(
         .map(|_| ())
 }
 
+/// Runs one user turn. `Some(route)` means the provider's usage limit ended the
+/// turn and it is to be finished on `route`; the client has not been told of
+/// the failure.
 #[allow(clippy::too_many_arguments)]
 fn run_codex_user_turn<W: Write>(
     codex: &mut CodexJsonRpcChild,
@@ -426,14 +497,15 @@ fn run_codex_user_turn<W: Write>(
     thread_id: &mut Option<String>,
     thread_model: &mut Option<String>,
     thread_provider: &mut Option<String>,
-    input: Vec<UserInput>,
-    client_user_message_id: Option<String>,
+    input: &[UserInput],
+    client_user_message_id: Option<&str>,
     model_and_provider: (Option<String>, String),
-    reasoning: Option<String>,
+    reasoning: Option<&str>,
+    usage_limit_fallback: &mut UsageLimitFallback,
     active_turn_rx: &Receiver<CodexActiveTurnRequest>,
     traceparent: Option<&str>,
     telemetry: &mut TurnTelemetry,
-) -> Result<()> {
+) -> Result<Option<Route>> {
     let (model, model_provider) = model_and_provider;
     if thread_id.is_none() {
         let thread = start_or_resume_thread(
@@ -455,6 +527,13 @@ fn run_codex_user_turn<W: Write>(
     if let Some(model) = thread_model.as_deref() {
         telemetry.set_model(model);
     }
+    // The route as Codex resolved it: the thread's model is known even when
+    // the turn named none.
+    let running = Route {
+        model: thread_model.clone(),
+        provider: model_provider.clone(),
+    };
+    usage_limit_fallback.turn_starting_on(&running.provider);
     let current_thread_id = thread_id
         .as_ref()
         .expect("thread id was initialized")
@@ -465,7 +544,7 @@ fn run_codex_user_turn<W: Write>(
         "input": input,
     });
     if let Some(client_user_message_id) = client_user_message_id {
-        params["clientUserMessageId"] = Value::String(client_user_message_id);
+        params["clientUserMessageId"] = Value::String(client_user_message_id.to_owned());
     }
     if let Some(model) = model {
         params["model"] = Value::String(model);
@@ -474,7 +553,7 @@ fn run_codex_user_turn<W: Write>(
     // `-rsn` message flag. Values match codex's ReasoningEffort enum
     // (none|minimal|low|medium|high|xhigh|max|ultra); validation happens upstream.
     if let Some(reasoning) = reasoning {
-        params["effort"] = Value::String(reasoning);
+        params["effort"] = Value::String(reasoning.to_owned());
     }
 
     // codex occasionally fails a turn at job-registration time with a transient
@@ -508,8 +587,24 @@ fn run_codex_user_turn<W: Write>(
             request_id,
             traceparent,
             telemetry,
+            usage_limit_fallback.has_fallback_for(&running.provider),
         )? {
-            TurnTermination::Done => return Ok(()),
+            TurnTermination::Done => return Ok(None),
+            TurnTermination::UsageLimitReached { withheld } => {
+                let fallback = usage_limit_fallback.on_usage_limit(&running, Instant::now());
+                if fallback.is_some() {
+                    codex.drain_until_turn_closed(&current_thread_id, &turn_id, &withheld);
+                } else {
+                    // Not reached while the failure is only withheld from a
+                    // provider that has a fallback. Should the two ever
+                    // disagree, the client still sees the failure.
+                    for value in &withheld {
+                        telemetry.observe_wire_value(value);
+                        codex.citations.write_value(stdout, value)?;
+                    }
+                }
+                return Ok(fallback);
+            }
             TurnTermination::RetriableEngineError { withheld } => {
                 if retries >= max_retries {
                     // Out of retry budget: release the withheld `systemError`
@@ -519,7 +614,7 @@ fn run_codex_user_turn<W: Write>(
                         telemetry.observe_wire_value(value);
                         codex.citations.write_value(stdout, value)?;
                     }
-                    return Ok(());
+                    return Ok(None);
                 }
                 retries += 1;
                 eprintln!(
@@ -547,6 +642,9 @@ enum OpenThread<'a> {
     Resume(&'a str),
     /// Fork a thread's history onto a different provider.
     Fork(&'a str),
+    /// Start a thread on a different provider, seeded with these messages
+    /// restating the conversation so far.
+    CarryOver(&'a [Value]),
 }
 
 fn start_or_resume_thread<W: Write>(
@@ -567,7 +665,7 @@ fn start_or_resume_thread<W: Write>(
         open => open,
     };
     let (method, mut params) = match open {
-        OpenThread::New => (
+        OpenThread::New | OpenThread::CarryOver(_) => (
             "thread/start",
             json!({
                 "cwd": cwd,
@@ -621,7 +719,34 @@ fn start_or_resume_thread<W: Write>(
     let id = next_request_id(request_id);
     codex.send_request(id, method, params, traceparent)?;
     let result = codex.read_response_or_forward(id, stdout, None)?;
-    started_codex_thread_from_response(&result, method)
+    let thread = started_codex_thread_from_response(&result, method)?;
+    if let OpenThread::CarryOver(messages) = open
+        && !messages.is_empty()
+    {
+        let id = next_request_id(request_id);
+        let params = json!({ "threadId": thread.id, "items": messages });
+        codex.send_request(id, "thread/inject_items", params, traceparent)?;
+        codex.read_response_or_forward(id, stdout, None)?;
+    }
+    Ok(thread)
+}
+
+/// A thread with all its turns, whichever provider it lives on.
+fn read_thread<W: Write>(
+    codex: &mut CodexJsonRpcChild,
+    stdout: &mut W,
+    request_id: &mut i64,
+    thread_id: &str,
+    traceparent: Option<&str>,
+) -> Result<Value> {
+    let id = next_request_id(request_id);
+    let params = json!({ "threadId": thread_id, "includeTurns": true });
+    codex.send_request(id, "thread/read", params, traceparent)?;
+    let mut result = codex.read_response_or_forward(id, stdout, None)?;
+    Ok(result
+        .get_mut("thread")
+        .map(Value::take)
+        .unwrap_or_default())
 }
 
 /// Whether a custom provider in `CODEX_CUSTOM_PROVIDERS` sets
@@ -807,7 +932,9 @@ impl CodexJsonRpcChild {
     /// before streaming any output, the error (and the `systemError` status that
     /// precedes it) are withheld and handed back via `RetriableEngineError` so
     /// the caller can either drop them and re-submit the turn, or forward them
-    /// once its retry budget is spent.
+    /// once its retry budget is spent. With `withhold_usage_limit`, a turn
+    /// ended by the provider's usage limit is withheld the same way, whether
+    /// or not it streamed output, and handed back via `UsageLimitReached`.
     #[allow(clippy::too_many_arguments)]
     fn read_until_turn_terminal<W: Write>(
         &mut self,
@@ -818,8 +945,12 @@ impl CodexJsonRpcChild {
         request_id: &mut i64,
         traceparent: Option<&str>,
         telemetry: &mut TurnTelemetry,
+        withhold_usage_limit: bool,
     ) -> Result<TurnTermination> {
-        let mut guard = TurnGuard::default();
+        let mut guard = TurnGuard {
+            withhold_usage_limit,
+            ..TurnGuard::default()
+        };
         let mut interrupt_request_id = None;
         let mut steer_request_ids = HashSet::new();
         loop {
@@ -875,7 +1006,12 @@ impl CodexJsonRpcChild {
                         self.citations.write_value(stdout, value)?;
                     }
                 }
-                GuardStep::ForwardThenDone(values) => {
+                GuardStep::UsageLimitReached(withheld) if interrupt_request_id.is_none() => {
+                    return Ok(TurnTermination::UsageLimitReached { withheld });
+                }
+                // A turn the client was interrupting is not finished elsewhere:
+                // its usage-limit failure is forwarded like any other ending.
+                GuardStep::UsageLimitReached(values) | GuardStep::ForwardThenDone(values) => {
                     for value in &values {
                         telemetry.observe_wire_value(value);
                         self.citations.write_value(stdout, value)?;
@@ -943,6 +1079,39 @@ impl CodexJsonRpcChild {
         Ok(())
     }
 
+    /// Discards what Codex sends up to and including the notification that
+    /// closes the turn whose failure is `withheld`. Codex reports a failure
+    /// first and closes the turn after; a thread left in between is recorded
+    /// as interrupted by the user. Gives up quietly: the close only tidies the
+    /// thread, it does not decide what happens next.
+    fn drain_until_turn_closed(&mut self, thread_id: &str, turn_id: &str, withheld: &[Value]) {
+        // Codex closes the turn right after the error; this only bounds a
+        // close that never comes.
+        const TURN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+        let closes_turn = |value: &Value| {
+            matches!(
+                notification_method(value),
+                Some("turn/completed" | "turn/failed")
+            )
+        };
+        if withheld.iter().any(closes_turn) {
+            return;
+        }
+        let deadline = Instant::now() + TURN_CLOSE_TIMEOUT;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self.read_value_timeout(remaining) {
+                Ok(Some(value))
+                    if closes_turn(&value)
+                        && notification_matches_scope(&value, Some(thread_id), Some(turn_id)) =>
+                {
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
+            }
+        }
+    }
+
     fn read_value(&mut self) -> Result<Value> {
         loop {
             let line = match self.stdout.recv() {
@@ -1005,16 +1174,24 @@ enum TurnTermination {
     /// were withheld so the caller can drop them and re-submit the turn, or
     /// forward them once its retry budget is spent.
     RetriableEngineError { withheld: Vec<Value> },
+    /// The provider's usage limit ended the turn. The failure was withheld so
+    /// the caller can finish the turn on a fallback provider.
+    UsageLimitReached { withheld: Vec<Value> },
 }
 
 /// Per-turn notification filter. Sits between codex's stdout and the client so
 /// a transient, output-free engine failure can be swallowed and retried without
-/// the client ever seeing a `systemError`. Pulled out of the blocking read loop
-/// so the decision logic is unit-testable.
+/// the client ever seeing a `systemError`. It can also withhold a usage-limit
+/// failure, at any point in the turn, so the turn can be finished on a fallback
+/// provider. Pulled out of the blocking read loop so the decision logic is
+/// unit-testable.
 #[derive(Default)]
 struct TurnGuard {
+    /// Whether a usage-limit failure is withheld: true when the turn's
+    /// provider has a fallback.
+    withhold_usage_limit: bool,
     /// A `systemError` status change held back because it may be immediately
-    /// followed by a retriable engine error we are going to swallow.
+    /// followed by an error we are going to swallow.
     pending_system_error: Option<Value>,
     /// Set once the turn streams real work (an item or a model round-trip), at
     /// which point retrying is no longer safe.
@@ -1030,6 +1207,9 @@ enum GuardStep {
     /// Withhold these (retriable) notifications; the caller drops them and
     /// re-submits the turn, or forwards them if it is out of retry budget.
     Retry(Vec<Value>),
+    /// Withhold these notifications: the provider's usage limit ended the
+    /// turn, which the caller finishes on a fallback provider.
+    UsageLimitReached(Vec<Value>),
 }
 
 impl TurnGuard {
@@ -1041,12 +1221,10 @@ impl TurnGuard {
         // `systemError` status we were holding) and hand both back so the caller
         // can drop them on retry or forward them once out of budget.
         if terminal && method == "error" && !self.streamed && is_retriable_engine_error(&value) {
-            let mut withheld = Vec::new();
-            if let Some(status) = self.pending_system_error.take() {
-                withheld.push(status);
-            }
-            withheld.push(value);
-            return GuardStep::Retry(withheld);
+            return GuardStep::Retry(self.withhold(value));
+        }
+        if terminal && self.withhold_usage_limit && usage_limit::is_usage_limit_error(&value) {
+            return GuardStep::UsageLimitReached(self.withhold(value));
         }
 
         // We are forwarding `value`; release any held status first to preserve
@@ -1058,8 +1236,9 @@ impl TurnGuard {
 
         // Defer a `systemError` status: it usually precedes the engine error,
         // and if we end up retrying we want to drop it rather than flicker a
-        // failed status at the client.
-        if !self.streamed && is_system_error_status(&value) {
+        // failed status at the client. A usage-limit failure is withheld after
+        // output too, so its status is deferred however far the turn got.
+        if (!self.streamed || self.withhold_usage_limit) && is_system_error_status(&value) {
             self.pending_system_error = Some(value);
             return GuardStep::Forward(out);
         }
@@ -1073,6 +1252,14 @@ impl TurnGuard {
         } else {
             GuardStep::Forward(out)
         }
+    }
+
+    /// The held `systemError` status, if any, then the terminal `failure`:
+    /// wire order.
+    fn withhold(&mut self, failure: Value) -> Vec<Value> {
+        let mut withheld = Vec::from_iter(self.pending_system_error.take());
+        withheld.push(failure);
+        withheld
     }
 }
 
@@ -1351,6 +1538,7 @@ mod tests {
         let mut forwarded = Vec::new();
         for (value, terminal) in events {
             match guard.observe(value, terminal) {
+                GuardStep::UsageLimitReached(_) => panic!("unexpected usage-limit failure"),
                 GuardStep::Retry(withheld) => {
                     return (methods(&forwarded), Some(methods(&withheld)));
                 }
@@ -1478,6 +1666,87 @@ mod tests {
         assert_eq!(
             forwarded,
             vec!["turn/started", "thread/status/changed", "error"]
+        );
+    }
+
+    fn usage_limit_error() -> Value {
+        json!({
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": "usageLimitExceeded",
+                    "message": "You've hit your usage limit."
+                },
+                "willRetry": false
+            }
+        })
+    }
+
+    fn guard_with_fallback() -> TurnGuard {
+        TurnGuard {
+            withhold_usage_limit: true,
+            ..TurnGuard::default()
+        }
+    }
+
+    #[test]
+    fn withholds_a_usage_limit_failure_with_its_held_status() {
+        let mut guard = guard_with_fallback();
+        guard.observe(turn_started(), false);
+        guard.observe(system_error_status(), false);
+        let GuardStep::UsageLimitReached(withheld) = guard.observe(usage_limit_error(), true)
+        else {
+            panic!("the usage-limit failure was not withheld");
+        };
+        assert_eq!(methods(&withheld), ["thread/status/changed", "error"]);
+    }
+
+    #[test]
+    fn withholds_a_usage_limit_failure_after_output_streamed() {
+        // Unlike an engine error, this failure can be recovered mid-turn, so it
+        // and its status are withheld even though earlier output was forwarded.
+        let mut guard = guard_with_fallback();
+        assert!(matches!(
+            guard.observe(agent_delta(), false),
+            GuardStep::Forward(forwarded) if methods(&forwarded) == ["item/agentMessage/delta"]
+        ));
+        assert!(matches!(
+            guard.observe(system_error_status(), false),
+            GuardStep::Forward(forwarded) if forwarded.is_empty()
+        ));
+        let GuardStep::UsageLimitReached(withheld) = guard.observe(usage_limit_error(), true)
+        else {
+            panic!("the usage-limit failure was not withheld");
+        };
+        assert_eq!(methods(&withheld), ["thread/status/changed", "error"]);
+    }
+
+    #[test]
+    fn a_status_held_for_a_usage_limit_is_released_ahead_of_any_other_ending() {
+        let mut guard = guard_with_fallback();
+        guard.observe(agent_delta(), false);
+        guard.observe(system_error_status(), false);
+        let other_error =
+            json!({ "method": "error", "params": { "error": { "message": "boom" } } });
+        let GuardStep::ForwardThenDone(forwarded) = guard.observe(other_error, true) else {
+            panic!("another failure must end the turn");
+        };
+        assert_eq!(methods(&forwarded), ["thread/status/changed", "error"]);
+    }
+
+    #[test]
+    fn without_a_fallback_a_usage_limit_failure_is_forwarded_as_before() {
+        // Output has streamed, so the status is not held and the failure ends
+        // the turn like any other.
+        let (forwarded, withheld) = drive(vec![
+            (agent_delta(), false),
+            (system_error_status(), false),
+            (usage_limit_error(), true),
+        ]);
+        assert_eq!(withheld, None);
+        assert_eq!(
+            forwarded,
+            vec!["item/agentMessage/delta", "thread/status/changed", "error"]
         );
     }
 

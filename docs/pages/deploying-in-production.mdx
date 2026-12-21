@@ -288,6 +288,57 @@ To bootstrap `access_token` mode:
    not exist yet, the console rejects the registration with a 422 and api-rs
    fails fast, so create the credential first.
 
+### Codex Usage-Limit Fallback
+
+A ChatGPT plan allows a fixed amount of Codex usage per window. Once it is
+spent, Codex refuses every request until the window resets, so each turn fails.
+To keep the deployment answering, name a second Codex provider for turns to
+move to:
+
+```yaml
+sandbox:
+  extraEnv:
+    CODEX_USAGE_LIMIT_FALLBACK_PROVIDER: openrouter
+    CODEX_USAGE_LIMIT_FALLBACK_MODEL: openrouter/auto
+```
+
+The fallback provider is any Codex provider the deployment can already reach,
+such as `openrouter` or a `codex.customProviders` entry, with its credential in
+the secrets backend. `CODEX_USAGE_LIMIT_FALLBACK_MODEL` is optional; without it
+the fallback is asked for the model the turn was already using, which works
+only when both providers name the model the same way.
+
+When a turn fails because its provider's usage limit is spent, the harness
+moves the conversation to the fallback provider and has it finish the turn.
+The client is not told of the failure: output the first provider streamed
+stays, and the fallback's output follows it. The sandbox log records the move
+as ``Codex provider `<name>` reached its usage limit; finishing the turn on
+`<fallback>` ``.
+
+A provider cannot read another provider's reasoning or compaction data, and
+refuses a request that carries it. So the conversation is not copied as it is.
+It continues in a new Codex thread on the fallback, with a new thread id,
+seeded with what the user and the agent said and a text record of what each
+tool call did. Left behind are the agent's reasoning, images from earlier
+turns, all but the start and end of a long tool result, and, in a conversation
+longer than about fifty thousand tokens, everything before its most recent
+part.
+
+Later turns in that sandbox stay on the fallback for
+`CODEX_USAGE_LIMIT_RETRY_AFTER_SECS` (default `1800`), then try their own
+provider again, carrying the conversation back the same way. If the limit is
+still spent, that costs one refused request and a move in each direction,
+each sending the conversation to its provider afresh, before the turn falls
+back again. Keep the value well above a minute. Each sandbox finds out about
+the limit on its own, so a new sandbox spends one refused request before it
+falls back. While a provider is limited, a turn that names it explicitly is
+served by the fallback too.
+
+Only a spent usage limit triggers the fallback: the plan allowance or quota
+that Codex reports as `usageLimitExceeded`, and the API spend caps. Other
+provider failures, including ordinary rate limiting, fail the turn as before.
+Without `CODEX_USAGE_LIMIT_FALLBACK_PROVIDER`, so does a spent usage limit.
+
 ### Claude Auth Modes
 
 :::warning[Dedicate the account to Centaur]
