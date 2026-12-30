@@ -1562,7 +1562,9 @@ A task may also set `harness`, `model`, and `reasoning` for its agent turn. `har
 
 These endpoints use the sandbox entitlement JWT injected by `iron-proxy`. For most sandboxes, every operation requires an active Console user linked to the sandbox principal and is scoped to tasks owned by that user. A task owned by another user returns `404`.
 
-A Discord bot session can manage tasks for its parent channel across threads. The sandbox must be bound to that guild and channel. Tasks run under the channel principal and deliver to the parent channel, never to a thread or DM. Omit `data.delivery_channel` or supply the same channel ID; another destination returns `422`. Personal ownership (`owner: "me"`) and task management from a scheduled run return `403`. Delivery uses the workflow host's `discord.post_message` tool and requires bot access to the channel.
+A Discord bot session can manage tasks for its parent channel across threads. The sandbox must be bound to that guild and channel. Tasks run under the original channel principal even when delivered elsewhere. Personal ownership (`owner: "me"`) and task management from a scheduled run return `403`.
+
+For Discord, set `data.delivery_channel` to a numeric channel or thread ID string in the same server. Omitting it defaults to the parent channel on create and retains the destination on update. The API checks ID syntax; the workflow host's `discord.post_message` tool checks the resolved ID and server before posting. DMs, other servers, and destinations the bot cannot post to fail delivery without falling back to the parent.
 
 When the sandbox principal is a Slack channel, the endpoints manage that channel's tasks instead. Any Slack user from a workspace the bot is installed in who requests the current turn may list, create, update, delete, or run them; no Console account is required. A turn without such a requester, such as a scheduled run, receives `403`. Channel tasks run with the channel principal's permissions and always deliver to the channel; omit `data.delivery_channel` or pass the channel's ID, since any other value returns `422`.
 

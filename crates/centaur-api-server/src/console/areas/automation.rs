@@ -944,20 +944,7 @@ async fn sandbox_draft(
             }
             draft.delivery_channel = Some(dm_user_id);
         }
-        (_, db::TaskOwner::Channel(principal_id)) => {
-            let channel = db::task_channel(pool, principal_id)
-                .await
-                .map_err(internal)?
-                .unwrap_or_default();
-            let requested = draft.delivery_channel.clone().flatten().unwrap_or_default();
-            let matches = requested.is_empty() || requested.trim().eq_ignore_ascii_case(&channel);
-            if !matches {
-                return Ok(Err(ConsoleError::unprocessable(
-                    "channel tasks always deliver to their own channel",
-                )));
-            }
-            draft.delivery_channel = Some(Some(channel));
-        }
+        (_, db::TaskOwner::Channel(_)) => {}
         (_, db::TaskOwner::Author(author_id)) => {
             let requested = draft.delivery_channel.clone().flatten().unwrap_or_default();
             let wants_dm = requested.trim().eq_ignore_ascii_case("dm")

@@ -950,25 +950,25 @@ pub(crate) fn slack_team_id_valid(value: &str) -> bool {
     slack_id_valid(value, b"TE")
 }
 
+pub(crate) fn discord_id_valid(id: &str) -> bool {
+    !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && id.parse::<u64>().is_ok()
+}
+
 /// Use the session principal's canonical identity, not editable labels or a task prompt.
 pub fn discord_channel_ids(foreign_id: &str) -> Option<(&str, &str)> {
     let (guild, channel) = foreign_id
         .strip_prefix("discord-channel-")?
         .split_once('-')?;
-    for id in [guild, channel] {
-        if id.starts_with('0')
-            || !id.bytes().all(|byte| byte.is_ascii_digit())
-            || id.parse::<u64>().is_err()
-        {
-            return None;
-        }
-    }
-    Some((guild, channel))
+    (discord_id_valid(guild) && discord_id_valid(channel)).then_some((guild, channel))
 }
 
-pub async fn task_channel(
-    connection: impl sqlx::PgExecutor<'_>,
+/// Discord threads and channels share an ID space. Slack channel tasks stay pinned.
+async fn channel_task_destination(
+    connection: &mut PgConnection,
     principal_id: i64,
+    requested: Option<&str>,
 ) -> Result<Option<String>> {
     let row: Option<(String, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT kind, foreign_id, slack_channel_id FROM principals WHERE id = $1")
@@ -977,18 +977,22 @@ pub async fn task_channel(
             .await?;
     Ok(match row {
         Some((kind, Some(identity), _)) if kind == "discord_channel" => {
-            discord_channel_ids(&identity).map(|(_, channel)| channel.to_owned())
+            discord_channel_ids(&identity).and_then(|(_, parent)| {
+                let target = requested.unwrap_or(parent);
+                discord_id_valid(target).then(|| target.to_owned())
+            })
         }
-        Some((kind, _, channel)) if kind == "slack_channel" => {
-            channel.filter(|id| slack_id_valid(id, b"CDGUW"))
-        }
+        Some((kind, _, channel)) if kind == "slack_channel" => channel.filter(|id| {
+            slack_id_valid(id, b"CDGUW")
+                && requested.is_none_or(|value| value.is_empty() || value.eq_ignore_ascii_case(id))
+        }),
         _ => None,
     })
 }
 
 /// The delivery-destination format.
 fn delivery_destination_valid(value: &str) -> bool {
-    slack_id_valid(value, b"CDGUW") || value.bytes().all(|byte| byte.is_ascii_digit())
+    slack_id_valid(value, b"CDGUW") || discord_id_valid(value)
 }
 
 /// Whether the destination is one the policy allows.
@@ -998,7 +1002,7 @@ async fn delivery_destination_available(
     destination: &str,
 ) -> Result<bool> {
     let destination = destination.trim().to_uppercase();
-    if destination.bytes().all(|byte| byte.is_ascii_digit()) {
+    if discord_id_valid(&destination) {
         return Ok(matches!(owner, TaskOwner::Channel(_)));
     }
     match owner {
@@ -1173,8 +1177,25 @@ async fn save_task(
     if let Some(enabled) = draft.enabled {
         candidate.enabled = enabled;
     }
-    if let Some(delivery_channel) = draft.delivery_channel {
-        candidate.delivery_channel = delivery_channel.unwrap_or_default().trim().to_owned();
+    let requested = draft
+        .delivery_channel
+        .as_ref()
+        .map(|value| value.as_deref().unwrap_or_default().trim());
+    if let TaskOwner::Channel(principal_id) = owner {
+        let destination =
+            requested.or_else(|| existing.as_ref().map(|task| task.delivery_channel.as_str()));
+        let Some(channel) = channel_task_destination(&mut tx, principal_id, destination).await?
+        else {
+            let mut errors = FieldErrors::new();
+            errors.add(
+                "delivery_channel",
+                "is not a valid destination for this channel",
+            );
+            return Ok(Some(TaskWrite::invalid(errors)));
+        };
+        candidate.delivery_channel = channel;
+    } else if let Some(channel) = requested {
+        candidate.delivery_channel = channel.to_owned();
     }
     if let Some(cron_expression) = draft.cron_expression {
         candidate.cron_expression = cron_expression
@@ -1196,11 +1217,6 @@ async fn save_task(
         candidate.reasoning = reasoning
             .map(|reasoning| reasoning.trim().to_ascii_lowercase())
             .filter(|reasoning| !reasoning.is_empty());
-    }
-    // `before_validation :set_channel_delivery, if: :principal`
-    if let TaskOwner::Channel(principal_id) = owner {
-        let channel = task_channel(&mut *tx, principal_id).await?;
-        candidate.delivery_channel = channel.unwrap_or_default().trim().to_owned();
     }
     // `before_validation :set_default_timezone`
     if candidate

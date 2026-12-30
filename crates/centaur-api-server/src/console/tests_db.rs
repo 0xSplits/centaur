@@ -1050,7 +1050,7 @@ async fn console_session_db_admin_manages_own_api_keys_from_a_session() {
 }
 
 #[tokio::test]
-async fn console_session_db_discord_tasks_are_bound_to_the_ingress_channel() {
+async fn console_session_db_discord_tasks_keep_their_owner_when_delivery_changes() {
     use crate::tests::{TestBackend, TestSessionPrincipalRegistrar};
     use centaur_console_db::scheduled_tasks::{ManualRun, run_now};
     use centaur_sandbox_core::SandboxSpec;
@@ -1101,15 +1101,12 @@ async fn console_session_db_discord_tasks_are_bound_to_the_ingress_channel() {
     let state = console_state(&fixture);
     state.mark_ready(runtime, None, Some(sessions.clone()), None);
     let app = super::sandbox::sandbox_router(state.clone()).with_state(state);
-    let create = |mut data: Value| {
-        data["name"] = json!("Daily report");
-        data["prompt"] = json!("Report usage");
-        data["cron_expression"] = json!("0 14 * * *");
+    let write = |method, path: &str, data: Value| {
         send(
             &app,
             request(
-                Method::POST,
-                "/scheduled_tasks",
+                method,
+                path,
                 &[
                     ("authorization", &format!("Bearer {token}")),
                     ("content-type", "application/json"),
@@ -1118,8 +1115,16 @@ async fn console_session_db_discord_tasks_are_bound_to_the_ingress_channel() {
             ),
         )
     };
+    let create = |mut data: Value| {
+        data["prompt"] = json!("Report usage");
+        data["cron_expression"] = json!("0 14 * * *");
+        write(Method::POST, "/scheduled_tasks", data)
+    };
 
-    assert_eq!(create(json!({})).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        create(json!({"name":"Report"})).await.status(),
+        StatusCode::FORBIDDEN
+    );
     sqlx::query("INSERT INTO sessions VALUES ($1, $2, $3)")
         .bind(format!("discord:{guild}:456:789"))
         .bind(&sandbox)
@@ -1132,26 +1137,42 @@ async fn console_session_db_discord_tasks_are_bound_to_the_ingress_channel() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        create(json!({"delivery_channel":"789"})).await.status(),
+        create(json!({"name":"DM","delivery_channel":"dm"}))
+            .await
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let created = create(json!({})).await;
+    let default = create(json!({"name":"Default"})).await;
+    assert_eq!(json_body(default).await["data"]["delivery_channel"], "456");
+    let created = create(json!({"name":"Daily report","delivery_channel":"789"})).await;
     assert_eq!(created.status(), StatusCode::CREATED);
     let payload = json_body(created).await;
-    assert_eq!(payload["data"]["delivery_channel"], "456");
+    assert_eq!(payload["data"]["delivery_channel"], "789");
+    let path = format!(
+        "/scheduled_tasks/{}",
+        payload["data"]["id"].as_str().unwrap()
+    );
+    for invalid in ["", "dm", "C123456789", "18446744073709551616"] {
+        let rejected = write(Method::PATCH, &path, json!({"delivery_channel":invalid})).await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let renamed = write(Method::PATCH, &path, json!({"name":"Usage report"})).await;
+    assert_eq!(json_body(renamed).await["data"]["delivery_channel"], "789");
+    let moved = write(Method::PATCH, &path, json!({"delivery_channel":"999"})).await;
+    assert_eq!(json_body(moved).await["data"]["delivery_channel"], "999");
     let id =
         centaur_console_db::decode_oid("tsk", payload["data"]["id"].as_str().unwrap()).unwrap();
     let start = |request: centaur_console_db::scheduled_tasks::RunRequest| {
         assert_eq!(request.input["platform"], "discord");
         assert_eq!(request.input["principal"], identity);
-        assert_eq!(request.input["channel"], "456");
+        assert_eq!(request.input["channel"], "999");
         async { Ok("run-1".to_owned()) }
     };
     let run = run_now(&fixture.pool, id, None, chrono::Utc::now(), start)
         .await
         .unwrap();
     assert!(matches!(run, ManualRun::Started { .. }));
-    sqlx::query("UPDATE scheduled_tasks SET delivery_channel = '789' WHERE id = $1")
+    sqlx::query("UPDATE scheduled_tasks SET delivery_channel = 'dm' WHERE id = $1")
         .bind(id)
         .execute(&fixture.pool)
         .await

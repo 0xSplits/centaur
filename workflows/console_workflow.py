@@ -148,7 +148,7 @@ def _split_text(text: str, limit: int, *, utf16: bool = False) -> list[str]:
     return chunks
 
 
-async def _deliver_to_discord(ctx: Any, channel: str, text: str) -> Any:
+async def _deliver_to_discord(ctx: Any, guild: str, channel: str, text: str) -> Any:
     chunks = _split_text(text, DISCORD_MESSAGE_LIMIT, utf16=True)
     messages = []
     for index, chunk in enumerate(chunks):
@@ -157,6 +157,7 @@ async def _deliver_to_discord(ctx: Any, channel: str, text: str) -> Any:
         delivery_id = f"{ctx.task_id}:discord:{index}".encode()
         args = {
             "channel": channel,
+            "expected_guild_id": guild,
             "content": chunk,
             "suppress_mentions": True,
             "suppress_embeds": True,
@@ -196,12 +197,12 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     prompt = _required_string(params, "prompt")
     principal = _required_string(params, "principal")
     channel = _required_string(params, "channel")
-    discord = params.get("platform") == "discord"
-    if discord and (
-        not re.fullmatch(r"[1-9][0-9]*", channel)
-        or not re.fullmatch(rf"discord-channel-[1-9][0-9]*-{channel}", principal)
-    ):
-        raise ValueError("Discord destination does not match the task principal")
+    discord_guild = None
+    if params.get("platform") == "discord":
+        owner = re.fullmatch(r"discord-channel-([1-9][0-9]*)-[1-9][0-9]*", principal)
+        if not owner or not re.fullmatch(r"[1-9][0-9]*", channel):
+            raise ValueError("Invalid Discord task owner or destination")
+        discord_guild = owner.group(1)
     scheduled_task_id = _required_string(params, "scheduled_task_id")
     slack_user_id = str(params.get("slack_user_id") or "").strip()
     # The task's harness, model, and reasoning level; an unset one keeps the default.
@@ -214,7 +215,7 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     async def run_agent() -> dict[str, str]:
         message_id = f"absurd-workflow:{ctx.task_id}:1:user"
         result = await ctx.agent_turn(
-            _task_prompt(prompt, discord),
+            _task_prompt(prompt, discord_guild is not None),
             principal=principal,
             message_id=message_id,
             idempotency_key=f"absurd-workflow-agent-turn:{message_id}",
@@ -242,8 +243,8 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     if not response_text:
         response_text = "The task completed without a text response."
 
-    if discord:
-        delivery = await _deliver_to_discord(ctx, channel, response_text)
+    if discord_guild is not None:
+        delivery = await _deliver_to_discord(ctx, discord_guild, channel, response_text)
     else:
         delivery = await _deliver_to_slack(ctx, channel, response_text, slack_user_id)
 

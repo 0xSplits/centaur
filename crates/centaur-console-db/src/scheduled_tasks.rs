@@ -25,7 +25,9 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 
-use crate::areas::automation::{SlackPolicy, begin_write, discord_channel_ids, slack_policy};
+use crate::areas::automation::{
+    SlackPolicy, begin_write, discord_channel_ids, discord_id_valid, slack_policy,
+};
 use crate::timestamp::{from_chrono, to_chrono};
 use crate::{Result, cron::Schedule, oid::oid};
 
@@ -303,10 +305,9 @@ async fn run_input(
         };
         match row.try_get::<&str, _>("kind")? {
             "discord_channel" => {
-                let Some((_, channel)) = discord_channel_ids(&foreign_id) else {
-                    return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
-                };
-                if channel != task.delivery_channel {
+                if discord_channel_ids(&foreign_id).is_none()
+                    || !discord_id_valid(&task.delivery_channel)
+                {
                     return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
                 }
                 input.insert("platform".to_owned(), json!("discord"));

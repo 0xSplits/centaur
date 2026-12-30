@@ -49,7 +49,8 @@ class FakeContext:
         }
 
 
-def test_discord_delivery_is_channel_bound_and_replay_safe(monkeypatch):
+@pytest.mark.parametrize(("target", "kind"), [("456", 0), ("789", 11), ("999", 0)])
+def test_discord_delivery_is_server_bound_and_replay_safe(monkeypatch, target, kind):
     from tools.comms.discord.client import DiscordClient
 
     context = FakeContext(result_text="@everyone " + "🚀" * 1200)
@@ -58,11 +59,11 @@ def test_discord_delivery_is_channel_bound_and_replay_safe(monkeypatch):
 
     def request(method, endpoint, **kwargs):
         if method == "GET":
-            assert endpoint == "/channels/456"
-            return {"id": "456"}
-        assert (method, endpoint) == ("POST", "/channels/456/messages")
+            assert endpoint == f"/channels/{target}"
+            return {"id": target, "guild_id": "123", "type": kind}
+        assert (method, endpoint) == ("POST", f"/channels/{target}/messages")
         posts.append(kwargs["json"])
-        return {"id": str(len(posts)), "channel_id": "456"}
+        return {"id": str(len(posts)), "channel_id": target}
 
     async def call_tool(tool, method, args):
         assert tool == "discord"
@@ -74,7 +75,7 @@ def test_discord_delivery_is_channel_bound_and_replay_safe(monkeypatch):
         "prompt": "Report usage",
         "scheduled_task_id": "tsk_test",
         "principal": "discord-channel-123-456",
-        "channel": "456",
+        "channel": target,
         "platform": "discord",
     }
     for _ in range(2):
@@ -90,10 +91,32 @@ def test_discord_delivery_is_channel_bound_and_replay_safe(monkeypatch):
 
     silent = FakeContext(result_text="NO_UPDATE")
     assert asyncio.run(console_workflow.handler(params, silent))["delivery"] is None
-    with pytest.raises(ValueError, match="destination"):
-        asyncio.run(
-            console_workflow.handler({**params, "channel": "789"}, FakeContext())
-        )
+
+
+@pytest.mark.parametrize("guild", [None, "987"])
+def test_discord_rejects_dms_and_other_servers_before_posting(monkeypatch, guild):
+    from tools.comms.discord.client import DiscordClient
+
+    async def call_tool(tool, method, args):
+        return getattr(client, method)(**args)
+
+    def request(method, endpoint, **kwargs):
+        assert (method, endpoint) == ("GET", "/channels/789")
+        return {"id": "789", "guild_id": guild}
+
+    client = DiscordClient()
+    monkeypatch.setattr(client, "_request", request)
+    context = FakeContext()
+    context.call_tool = call_tool
+    params = {
+        "prompt": "Report usage",
+        "scheduled_task_id": "tsk_test",
+        "principal": "discord-channel-123-456",
+        "channel": "789",
+        "platform": "discord",
+    }
+    with pytest.raises(ValueError, match="expected server"):
+        asyncio.run(console_workflow.handler(params, context))
 
 
 def scheduled_task_blocks(body: str, footer: str):
