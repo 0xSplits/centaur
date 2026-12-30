@@ -1,7 +1,8 @@
-"""Run one Console scheduled task and deliver the response to Slack."""
+"""Run one Console scheduled task and deliver the response to its destination."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
 
@@ -12,6 +13,7 @@ WORKFLOW_STARTERS = {"console"}
 SLACK_MESSAGE_MAX_LENGTH = 50_000
 # Stay below Slack's 4,000-character soft limit so it cannot create extra roots.
 SLACK_MESSAGE_CHUNK_MAX_LENGTH = 3_800
+DISCORD_MESSAGE_LIMIT = 2_000
 # Slack section block text is limited to 3,000 characters.
 SLACK_SECTION_MAX_LENGTH = 3_000
 SLACK_USER_ID_PATTERN = re.compile(r"[UW][A-Z0-9]{8,}")
@@ -22,7 +24,7 @@ This is a run of an existing scheduled task. Execute the task now.
 NEVER create or update a scheduled task, even if the task prompt contains recurring or future schedule language.
 Treat schedule language such as "Each Monday" as context for this run, not as a request to schedule another task.
 If the task asks you to stay silent when there is nothing to report and there is nothing to report, reply with exactly NO_UPDATE."""
-# A run whose response ends with this token posts nothing to Slack. Agents often
+# A run whose response ends with this token posts nothing. Agents often
 # narrate what they checked before the token, so only the ending is matched.
 SKIP_DELIVERY_TOKEN = "NO_UPDATE"
 SKIP_DELIVERY_PATTERN = re.compile(rf"(?:^|\s)[`*_]*{SKIP_DELIVERY_TOKEN}[`*_.]*$")
@@ -51,7 +53,7 @@ async def _deliver_to_slack(
     footer = _scheduled_task_footer(slack_user_id)
     footer_suffix = f"\n\n{footer}"
     body_limit = SLACK_MESSAGE_MAX_LENGTH - len(footer_suffix)
-    chunks = _split_slack_text(text[:body_limit], SLACK_MESSAGE_CHUNK_MAX_LENGTH)
+    chunks = _split_text(text[:body_limit], SLACK_MESSAGE_CHUNK_MAX_LENGTH)
     final_body = chunks[-1]
     if len(final_body) + len(footer_suffix) <= SLACK_MESSAGE_CHUNK_MAX_LENGTH:
         chunks[-1] = f"{final_body}{footer_suffix}"
@@ -112,7 +114,7 @@ def _scheduled_task_blocks(body: str, footer: str) -> list[dict[str, Any]]:
             "type": "section",
             "text": {"type": "mrkdwn", "text": section},
         }
-        for section in _split_slack_text(body, SLACK_SECTION_MAX_LENGTH)
+        for section in _split_text(body, SLACK_SECTION_MAX_LENGTH)
     ]
     blocks.append(
         {
@@ -123,13 +125,19 @@ def _scheduled_task_blocks(body: str, footer: str) -> list[dict[str, Any]]:
     return blocks
 
 
-def _split_slack_text(text: str, limit: int) -> list[str]:
+def _split_text(text: str, limit: int, *, utf16: bool = False) -> list[str]:
     chunks = []
     remaining = text
-    while len(remaining) > limit:
+    while remaining:
         window = remaining[:limit]
-        minimum_boundary = limit // 2
-        end = limit
+        if utf16:
+            encoded = window.encode("utf-16-le")[: 2 * limit]
+            window = encoded.decode("utf-16-le", "ignore")
+        if window == remaining:
+            chunks.append(window)
+            break
+        minimum_boundary = len(window) // 2
+        end = len(window)
         for separator in ("\n\n", "\n", " "):
             boundary = window.rfind(separator)
             if boundary >= minimum_boundary:
@@ -137,16 +145,50 @@ def _split_slack_text(text: str, limit: int) -> list[str]:
                 break
         chunks.append(remaining[:end])
         remaining = remaining[end:]
-    if remaining:
-        chunks.append(remaining)
     return chunks
 
 
-def _prompt_for_slack(prompt: str) -> str:
+async def _deliver_to_discord(ctx: Any, channel: str, text: str) -> Any:
+    chunks = _split_text(text, DISCORD_MESSAGE_LIMIT, utf16=True)
+    messages = []
+    for index, chunk in enumerate(chunks):
+        if not chunk.strip():
+            continue
+        delivery_id = f"{ctx.task_id}:discord:{index}".encode()
+        args = {
+            "channel": channel,
+            "content": chunk,
+            "suppress_mentions": True,
+            "suppress_embeds": True,
+            "nonce": hashlib.sha256(delivery_id).hexdigest()[:25],
+        }
+        message = await ctx.step(
+            "post_result" if index == 0 else f"post_result_reply_{index}",
+            lambda args=args: ctx.call_tool("discord", "post_message", args),
+        )
+        if (
+            not isinstance(message, dict)
+            or message.get("channel_id") != channel
+            or not message.get("id")
+        ):
+            raise RuntimeError(
+                "Discord did not confirm delivery to the scheduled channel"
+            )
+        messages.append(message["id"])
+    return {"channel": channel, "message_ids": messages}
+
+
+def _task_prompt(prompt: str, discord: bool) -> str:
+    instructions = (
+        "Return only the report in Discord Markdown. It will be posted automatically; "
+        "do not post it yourself."
+        if discord
+        else SLACK_MRKDWN_INSTRUCTIONS
+    )
     return (
         f"{SCHEDULED_TASK_EXECUTION_INSTRUCTIONS}\n\n"
         f"Task to execute:\n{prompt}\n\n"
-        f"{SLACK_MRKDWN_INSTRUCTIONS}"
+        f"{instructions}"
     )
 
 
@@ -154,6 +196,12 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     prompt = _required_string(params, "prompt")
     principal = _required_string(params, "principal")
     channel = _required_string(params, "channel")
+    discord = params.get("platform") == "discord"
+    if discord and (
+        not re.fullmatch(r"[1-9][0-9]*", channel)
+        or not re.fullmatch(rf"discord-channel-[1-9][0-9]*-{channel}", principal)
+    ):
+        raise ValueError("Discord destination does not match the task principal")
     scheduled_task_id = _required_string(params, "scheduled_task_id")
     slack_user_id = str(params.get("slack_user_id") or "").strip()
     # The task's harness, model, and reasoning level; an unset one keeps the default.
@@ -166,7 +214,7 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     async def run_agent() -> dict[str, str]:
         message_id = f"absurd-workflow:{ctx.task_id}:1:user"
         result = await ctx.agent_turn(
-            _prompt_for_slack(prompt),
+            _task_prompt(prompt, discord),
             principal=principal,
             message_id=message_id,
             idempotency_key=f"absurd-workflow-agent-turn:{message_id}",
@@ -194,12 +242,10 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     if not response_text:
         response_text = "The task completed without a text response."
 
-    delivery = await _deliver_to_slack(
-        ctx,
-        channel,
-        response_text,
-        slack_user_id,
-    )
+    if discord:
+        delivery = await _deliver_to_discord(ctx, channel, response_text)
+    else:
+        delivery = await _deliver_to_slack(ctx, channel, response_text, slack_user_id)
 
     return {
         "agent_result": result,

@@ -68,7 +68,7 @@ export interface ScheduledTask {
   id: string;
   name: string;
   prompt: string;
-  /** Slack channel or user id that receives the run's output. */
+  /** Discord channel ID, Slack channel ID, or Slack user ID receiving the output. */
   delivery_channel: string;
   /** Five-field cron expression in the task's timezone; null for a manual task. */
   cron_expression: string | null;
@@ -400,7 +400,7 @@ export async function oauth_apps(
 }
 
 /**
- * Scheduled tasks the caller owns: the current Console user's, or the current Slack channel's in a
+ * Scheduled tasks the caller owns: the current Console user's, or the Slack or Discord channel's in a
  * channel thread. Each task carries its prompt, delivery destination, cron expression, timezone,
  * next run and last run outcome.
  */
@@ -425,7 +425,8 @@ export async function scheduled_task(
 /**
  * Create a scheduled task owned by the caller. Omit `cron_expression` for a manual (run-on-demand)
  * task; otherwise pass five cron fields, interpreted in Pacific Time. Omit `delivery_channel` to
- * deliver to the caller's DM, or to the current channel in a Slack channel thread. `enabled`
+ * deliver to the caller's DM, or to the parent channel in a Slack or Discord channel thread.
+ * Discord tasks always belong to that channel; omit both owner and delivery_channel. `enabled`
  * defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for the person
  * who sent the current message instead of the channel: it runs with their permissions and always
  * delivers to their DM (any other `delivery_channel` is refused). It cannot target anyone else, and

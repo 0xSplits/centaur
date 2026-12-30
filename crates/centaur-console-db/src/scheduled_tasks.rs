@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 
-use crate::areas::automation::{SlackPolicy, begin_write, slack_policy};
+use crate::areas::automation::{SlackPolicy, begin_write, discord_channel_ids, slack_policy};
 use crate::timestamp::{from_chrono, to_chrono};
 use crate::{Result, cron::Schedule, oid::oid};
 
@@ -286,25 +286,45 @@ async fn run_input(
     let mut input = Map::new();
     input.insert("prompt".to_owned(), json!(task.prompt));
     if let Some(principal_id) = task.principal_id {
-        let row = sqlx::query("SELECT foreign_id, slack_team_id FROM principals WHERE id = $1")
-            .bind(principal_id)
-            .fetch_optional(&mut *connection)
-            .await?;
+        let row =
+            sqlx::query("SELECT kind, foreign_id, slack_team_id FROM principals WHERE id = $1")
+                .bind(principal_id)
+                .fetch_optional(&mut *connection)
+                .await?;
         let Some(row) = row else {
             return Ok(Err(
-                "the task's Slack channel principal no longer exists".to_owned()
+                "the task's channel principal no longer exists".to_owned()
             ));
         };
         let Some(foreign_id) = row.try_get::<Option<String>, _>("foreign_id")? else {
             return Ok(Err(
-                "the task's Slack channel principal has no foreign ID".to_owned()
+                "the task's channel principal has no foreign ID".to_owned()
             ));
         };
-        let team_id = present(row.try_get("slack_team_id")?);
-        if !bot_channel_available(connection, &task.delivery_channel, team_id.as_deref(), None)
-            .await?
-        {
-            return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+        match row.try_get::<&str, _>("kind")? {
+            "discord_channel" => {
+                let Some((_, channel)) = discord_channel_ids(&foreign_id) else {
+                    return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+                };
+                if channel != task.delivery_channel {
+                    return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+                }
+                input.insert("platform".to_owned(), json!("discord"));
+            }
+            "slack_channel" => {
+                let team_id = present(row.try_get("slack_team_id")?);
+                if !bot_channel_available(
+                    connection,
+                    &task.delivery_channel,
+                    team_id.as_deref(),
+                    None,
+                )
+                .await?
+                {
+                    return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+                }
+            }
+            _ => return Ok(Err(DESTINATION_UNAVAILABLE.to_owned())),
         }
         input.insert("principal".to_owned(), json!(foreign_id));
     } else if let Some(author_id) = task.author_id {

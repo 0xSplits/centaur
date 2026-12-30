@@ -129,7 +129,7 @@ pub async fn list_author_tasks(pool: &PgPool, author_id: i64) -> Result<Vec<Sche
     .await
 }
 
-/// The tasks a Slack channel principal owns.
+/// The tasks a channel principal owns.
 pub async fn list_principal_tasks(pool: &PgPool, principal_id: i64) -> Result<Vec<ScheduledTask>> {
     query_tasks(
         pool,
@@ -410,7 +410,7 @@ pub fn sandbox_payloads(tasks: &[ScheduledTask]) -> Vec<SandboxTaskPayload> {
     tasks.iter().map(sandbox_payload).collect()
 }
 
-/// One task in a Slack channel principal's scope.
+/// One task in a channel principal's scope.
 pub async fn find_principal_task(
     pool: &PgPool,
     principal_id: i64,
@@ -727,7 +727,7 @@ pub struct TaskDraft {
 pub enum TaskOwner {
     /// A Console user's own task.
     Author(i64),
-    /// A Slack channel principal's task.
+    /// A Slack or Discord channel principal's task.
     Channel(i64),
 }
 
@@ -950,9 +950,45 @@ pub(crate) fn slack_team_id_valid(value: &str) -> bool {
     slack_id_valid(value, b"TE")
 }
 
+/// Use the session principal's canonical identity, not editable labels or a task prompt.
+pub fn discord_channel_ids(foreign_id: &str) -> Option<(&str, &str)> {
+    let (guild, channel) = foreign_id
+        .strip_prefix("discord-channel-")?
+        .split_once('-')?;
+    for id in [guild, channel] {
+        if id.starts_with('0')
+            || !id.bytes().all(|byte| byte.is_ascii_digit())
+            || id.parse::<u64>().is_err()
+        {
+            return None;
+        }
+    }
+    Some((guild, channel))
+}
+
+pub async fn task_channel(
+    connection: impl sqlx::PgExecutor<'_>,
+    principal_id: i64,
+) -> Result<Option<String>> {
+    let row: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT kind, foreign_id, slack_channel_id FROM principals WHERE id = $1")
+            .bind(principal_id)
+            .fetch_optional(connection)
+            .await?;
+    Ok(match row {
+        Some((kind, Some(identity), _)) if kind == "discord_channel" => {
+            discord_channel_ids(&identity).map(|(_, channel)| channel.to_owned())
+        }
+        Some((kind, _, channel)) if kind == "slack_channel" => {
+            channel.filter(|id| slack_id_valid(id, b"CDGUW"))
+        }
+        _ => None,
+    })
+}
+
 /// The delivery-destination format.
 fn delivery_destination_valid(value: &str) -> bool {
-    slack_id_valid(value, b"CDGUW")
+    slack_id_valid(value, b"CDGUW") || value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether the destination is one the policy allows.
@@ -962,6 +998,9 @@ async fn delivery_destination_available(
     destination: &str,
 ) -> Result<bool> {
     let destination = destination.trim().to_uppercase();
+    if destination.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(matches!(owner, TaskOwner::Channel(_)));
+    }
     match owner {
         TaskOwner::Author(user_id) => {
             let policy = slack_policy(connection, user_id).await?;
@@ -1160,12 +1199,7 @@ async fn save_task(
     }
     // `before_validation :set_channel_delivery, if: :principal`
     if let TaskOwner::Channel(principal_id) = owner {
-        let channel: Option<String> =
-            sqlx::query_scalar("SELECT slack_channel_id FROM principals WHERE id = $1")
-                .bind(principal_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
+        let channel = task_channel(&mut *tx, principal_id).await?;
         candidate.delivery_channel = channel.unwrap_or_default().trim().to_owned();
     }
     // `before_validation :set_default_timezone`
@@ -1337,8 +1371,10 @@ struct Candidate {
     // A present prompt of at most 64 KiB.
     #[garde(length(chars, min = 1, max = 65536))]
     prompt: String,
-    // Present, and a Slack channel or user id.
-    #[garde(length(chars, min = 1), pattern(r"^[CDGUW][A-Z0-9]{8,}$"))]
+    #[garde(
+        length(chars, min = 1),
+        pattern(r"^([CDGUW][A-Z0-9]{8,}|[1-9][0-9]{0,19})$")
+    )]
     delivery_channel: String,
     // Valid cron, read in the record's timezone.
     #[garde(custom(task_rules::cron_schedule(self.timezone.as_deref())))]

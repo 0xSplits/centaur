@@ -49,6 +49,53 @@ class FakeContext:
         }
 
 
+def test_discord_delivery_is_channel_bound_and_replay_safe(monkeypatch):
+    from tools.comms.discord.client import DiscordClient
+
+    context = FakeContext(result_text="@everyone " + "🚀" * 1200)
+    client = DiscordClient()
+    posts = []
+
+    def request(method, endpoint, **kwargs):
+        if method == "GET":
+            assert endpoint == "/channels/456"
+            return {"id": "456"}
+        assert (method, endpoint) == ("POST", "/channels/456/messages")
+        posts.append(kwargs["json"])
+        return {"id": str(len(posts)), "channel_id": "456"}
+
+    async def call_tool(tool, method, args):
+        assert tool == "discord"
+        return getattr(client, method)(**args)
+
+    monkeypatch.setattr(client, "_request", request)
+    context.call_tool = call_tool
+    params = {
+        "prompt": "Report usage",
+        "scheduled_task_id": "tsk_test",
+        "principal": "discord-channel-123-456",
+        "channel": "456",
+        "platform": "discord",
+    }
+    for _ in range(2):
+        asyncio.run(console_workflow.handler(params, context))
+    assert len(posts) == 2
+    assert "".join(post["content"] for post in posts) == context.result_text
+    assert len({post["nonce"] for post in posts}) == len(posts)
+    for post in posts:
+        assert len(post["content"].encode("utf-16-le")) <= 4000
+        assert post["allowed_mentions"] == {"parse": []}
+        assert post["enforce_nonce"]
+    assert not context.slack_calls
+
+    silent = FakeContext(result_text="NO_UPDATE")
+    assert asyncio.run(console_workflow.handler(params, silent))["delivery"] is None
+    with pytest.raises(ValueError, match="destination"):
+        asyncio.run(
+            console_workflow.handler({**params, "channel": "789"}, FakeContext())
+        )
+
+
 def scheduled_task_blocks(body: str, footer: str):
     blocks = []
     if body:
