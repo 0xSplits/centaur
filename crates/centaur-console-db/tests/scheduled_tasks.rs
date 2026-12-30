@@ -690,6 +690,55 @@ async fn runs_a_task_with_its_model_and_reasoning_level() {
 }
 
 #[tokio::test]
+async fn slack_channel_tasks_cannot_redirect_to_discord_or_another_slack_channel() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let channel = fixture.slack_id('C');
+    let other = fixture.slack_id('G');
+    fixture.bot_channel(&channel, false, &[]).await;
+    fixture.bot_channel(&other, false, &[]).await;
+    let (principal, _) = fixture.channel_principal(&channel).await;
+    let owner = TaskOwner::Channel(principal);
+    let task = create_task(
+        &fixture.pool,
+        owner,
+        TaskDraft {
+            name: Some("Daily summary".to_owned()),
+            prompt: Some("Summarize".to_owned()),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .unwrap();
+    assert_eq!(task.delivery_channel, channel);
+    for target in [other, "123456789".to_owned()] {
+        let result = update_task(
+            &fixture.pool,
+            owner,
+            task.id,
+            TaskDraft {
+                delivery_channel: Some(Some(target)),
+                ..TaskDraft::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            result
+                .errors
+                .entries()
+                .any(|(name, _)| name == "delivery_channel")
+        );
+    }
+}
+
+#[tokio::test]
 async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
 

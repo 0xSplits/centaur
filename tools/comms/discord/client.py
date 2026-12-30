@@ -203,16 +203,31 @@ class DiscordClient:
         content: str,
         reply_to_message_id: str | None = None,
         suppress_embeds: bool = False,
+        suppress_mentions: bool = False,
+        nonce: str | None = None,
+        expected_guild_id: str | None = None,
     ) -> dict[str, Any]:
         """Post a message to a channel by name or ID.
 
         Set ``suppress_embeds`` to stop Discord unfurling link previews — useful
         for status/alert posts whose URLs should stay compact.
+        A stable nonce lets Discord deduplicate recent retries by the same bot.
+        Set ``expected_guild_id`` to require an exact channel or thread ID in that server.
         """
         resolved = self._find_channel(channel)
+        if expected_guild_id is not None and (
+            not expected_guild_id
+            or resolved["guild_id"] != expected_guild_id
+            or resolved["id"] != channel
+        ):
+            raise ValueError("Discord destination is not in the expected server")
         payload: dict[str, Any] = {"content": content}
         if suppress_embeds:
             payload["flags"] = SUPPRESS_EMBEDS
+        if suppress_mentions:
+            payload["allowed_mentions"] = {"parse": []}
+        if nonce:
+            payload.update(nonce=nonce, enforce_nonce=True)
         if reply_to_message_id:
             payload["message_reference"] = {"message_id": reply_to_message_id}
         msg = self._request("POST", f"/channels/{resolved['id']}/messages", json=payload)

@@ -533,7 +533,7 @@ async fn sandbox_index(
     context: SandboxContext,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&state, &pool, &context, None, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -556,7 +556,7 @@ async fn sandbox_show(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&state, &pool, &context, None, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -577,7 +577,7 @@ async fn sandbox_create(
     ConsoleData(data): ConsoleData<SandboxTaskData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), true).await? {
+    let (owner, personal) = match sandbox_owner(&state, &pool, &context, Some(&data), true).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -598,7 +598,8 @@ async fn sandbox_update(
     ConsoleData(data): ConsoleData<SandboxTaskData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), false).await? {
+    let (owner, personal) = match sandbox_owner(&state, &pool, &context, Some(&data), false).await?
+    {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -624,7 +625,7 @@ async fn sandbox_destroy(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&state, &pool, &context, None, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -646,7 +647,7 @@ async fn sandbox_run(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&state, &pool, &context, None, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -730,6 +731,7 @@ fn requested_owner(data: Option<&SandboxTaskData>, creating: bool) -> Result<boo
 /// The task owner a sandbox request may manage, or the response that refuses
 /// it.
 async fn sandbox_owner(
+    state: &AppState,
     pool: &sqlx::PgPool,
     context: &SandboxContext,
     data: Option<&SandboxTaskData>,
@@ -742,6 +744,24 @@ async fn sandbox_owner(
     let Some(principal) = sandbox_principal(pool, context).await? else {
         return Ok(Err(sandbox_forbidden()));
     };
+    if principal.kind == "discord_channel" {
+        if personal || context.proxy.is_none() {
+            return Ok(Err(sandbox_forbidden()));
+        }
+        let Some((guild, channel)) = principal
+            .foreign_id
+            .as_deref()
+            .and_then(db::discord_channel_ids)
+        else {
+            return Ok(Err(sandbox_forbidden()));
+        };
+        if !discord_session_matches(&state.pool()?, &context.claims.sandbox_id, guild, channel)
+            .await?
+        {
+            return Ok(Err(sandbox_forbidden()));
+        }
+        return Ok(Ok((db::TaskOwner::Channel(principal.id), false)));
+    }
     if principal.kind == "slack_channel" {
         if personal {
             return Ok(match personal_channel_author(pool, context).await? {
@@ -766,6 +786,25 @@ async fn sandbox_owner(
             None => Err(sandbox_forbidden()),
         },
     )
+}
+
+/// A scheduled run shares the channel principal, but only an ingress session can manage tasks.
+async fn discord_session_matches(
+    sessions: &sqlx::PgPool,
+    sandbox: &str,
+    guild: &str,
+    channel: &str,
+) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE sandbox_id = $1 \
+         AND metadata->>'source' = 'discordbot' \
+         AND (thread_key = $2 OR starts_with(thread_key, $2 || ':')))",
+    )
+    .bind(sandbox)
+    .bind(format!("discord:{guild}:{channel}"))
+    .fetch_one(sessions)
+    .await
+    .map_err(internal)
 }
 
 /// The Slack user who sent the current turn, when the request may act for a
@@ -905,23 +944,7 @@ async fn sandbox_draft(
             }
             draft.delivery_channel = Some(dm_user_id);
         }
-        (_, db::TaskOwner::Channel(principal_id)) => {
-            let channel: Option<String> =
-                sqlx::query_scalar("SELECT slack_channel_id FROM principals WHERE id = $1")
-                    .bind(principal_id)
-                    .fetch_optional(pool)
-                    .await
-                    .map_err(internal)?;
-            let channel = channel.unwrap_or_default();
-            let requested = draft.delivery_channel.clone().flatten().unwrap_or_default();
-            let matches = requested.is_empty() || requested.trim().eq_ignore_ascii_case(&channel);
-            if !matches {
-                return Ok(Err(ConsoleError::unprocessable(
-                    "tasks created in a Slack channel thread always deliver to that channel",
-                )));
-            }
-            draft.delivery_channel = Some(Some(channel));
-        }
+        (_, db::TaskOwner::Channel(_)) => {}
         (_, db::TaskOwner::Author(author_id)) => {
             let requested = draft.delivery_channel.clone().flatten().unwrap_or_default();
             let wants_dm = requested.trim().eq_ignore_ascii_case("dm")

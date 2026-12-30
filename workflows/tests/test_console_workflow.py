@@ -49,6 +49,76 @@ class FakeContext:
         }
 
 
+@pytest.mark.parametrize(("target", "kind"), [("456", 0), ("789", 11), ("999", 0)])
+def test_discord_delivery_is_server_bound_and_replay_safe(monkeypatch, target, kind):
+    from tools.comms.discord.client import DiscordClient
+
+    context = FakeContext(result_text="@everyone " + "🚀" * 1200)
+    client = DiscordClient()
+    posts = []
+
+    def request(method, endpoint, **kwargs):
+        if method == "GET":
+            assert endpoint == f"/channels/{target}"
+            return {"id": target, "guild_id": "123", "type": kind}
+        assert (method, endpoint) == ("POST", f"/channels/{target}/messages")
+        posts.append(kwargs["json"])
+        return {"id": str(len(posts)), "channel_id": target}
+
+    async def call_tool(tool, method, args):
+        assert tool == "discord"
+        return getattr(client, method)(**args)
+
+    monkeypatch.setattr(client, "_request", request)
+    context.call_tool = call_tool
+    params = {
+        "prompt": "Report usage",
+        "scheduled_task_id": "tsk_test",
+        "principal": "discord-channel-123-456",
+        "channel": target,
+        "platform": "discord",
+    }
+    for _ in range(2):
+        asyncio.run(console_workflow.handler(params, context))
+    assert len(posts) == 2
+    assert "".join(post["content"] for post in posts) == context.result_text
+    assert len({post["nonce"] for post in posts}) == len(posts)
+    for post in posts:
+        assert len(post["content"].encode("utf-16-le")) <= 4000
+        assert post["allowed_mentions"] == {"parse": []}
+        assert post["enforce_nonce"]
+    assert not context.slack_calls
+
+    silent = FakeContext(result_text="NO_UPDATE")
+    assert asyncio.run(console_workflow.handler(params, silent))["delivery"] is None
+
+
+@pytest.mark.parametrize("guild", [None, "987"])
+def test_discord_rejects_dms_and_other_servers_before_posting(monkeypatch, guild):
+    from tools.comms.discord.client import DiscordClient
+
+    async def call_tool(tool, method, args):
+        return getattr(client, method)(**args)
+
+    def request(method, endpoint, **kwargs):
+        assert (method, endpoint) == ("GET", "/channels/789")
+        return {"id": "789", "guild_id": guild}
+
+    client = DiscordClient()
+    monkeypatch.setattr(client, "_request", request)
+    context = FakeContext()
+    context.call_tool = call_tool
+    params = {
+        "prompt": "Report usage",
+        "scheduled_task_id": "tsk_test",
+        "principal": "discord-channel-123-456",
+        "channel": "789",
+        "platform": "discord",
+    }
+    with pytest.raises(ValueError, match="expected server"):
+        asyncio.run(console_workflow.handler(params, context))
+
+
 def scheduled_task_blocks(body: str, footer: str):
     blocks = []
     if body:

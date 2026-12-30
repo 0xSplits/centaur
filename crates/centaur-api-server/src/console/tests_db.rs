@@ -173,7 +173,11 @@ async fn insert_user(
 }
 
 fn app(fixture: &Fixture) -> Router {
-    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+    build_router_with_app_state(console_state(fixture))
+}
+
+fn console_state(fixture: &Fixture) -> AppState {
+    AppState::unready(ApiAuthConfig::testing("test-secret"))
         .with_console_db(fixture.pool.clone())
         .with_console_write_db(fixture.pool.clone())
         .with_console_session(
@@ -191,8 +195,7 @@ fn app(fixture: &Fixture) -> Router {
                 )
                 .unwrap(),
             ),
-        );
-    build_router_with_app_state(state)
+        )
 }
 
 fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: Body) -> Request<Body> {
@@ -1044,6 +1047,140 @@ async fn console_session_db_admin_manages_own_api_keys_from_a_session() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn console_session_db_discord_tasks_keep_their_owner_when_delivery_changes() {
+    use crate::tests::{TestBackend, TestSessionPrincipalRegistrar};
+    use centaur_console_db::scheduled_tasks::{ManualRun, run_now};
+    use centaur_sandbox_core::SandboxSpec;
+    use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
+    use centaur_session_sqlx::PgSessionStore;
+    use std::sync::Arc;
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let guild = u64::from_str_radix(&fixture.unique[..16], 16)
+        .unwrap()
+        .max(1);
+    let identity = format!("discord-channel-{guild}-456");
+    let principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Channel', 'discord_channel', '{}', $2, now(), now()) RETURNING id",
+    )
+    .bind(&identity)
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let (proxy, sandbox) = fixture.proxy(principal).await;
+    let token = sandbox_token(
+        JWT_SECRET,
+        &sandbox_claims(
+            &oid("prx", proxy),
+            &sandbox,
+            &oid("prn", principal),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        ),
+    );
+    let sessions = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*fixture.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMP TABLE sessions (thread_key text, sandbox_id text, metadata jsonb)")
+        .execute(&sessions)
+        .await
+        .unwrap();
+    let runtime = SessionRuntime::new(
+        PgSessionStore::new(sessions.clone()),
+        SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+        TestSessionPrincipalRegistrar,
+    );
+    let state = console_state(&fixture);
+    state.mark_ready(runtime, None, Some(sessions.clone()), None);
+    let app = super::sandbox::sandbox_router(state.clone()).with_state(state);
+    let write = |method, path: &str, data: Value| {
+        send(
+            &app,
+            request(
+                method,
+                path,
+                &[
+                    ("authorization", &format!("Bearer {token}")),
+                    ("content-type", "application/json"),
+                ],
+                Body::from(json!({"data": data}).to_string()),
+            ),
+        )
+    };
+    let create = |mut data: Value| {
+        data["prompt"] = json!("Report usage");
+        data["cron_expression"] = json!("0 14 * * *");
+        write(Method::POST, "/scheduled_tasks", data)
+    };
+
+    assert_eq!(
+        create(json!({"name":"Report"})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO sessions VALUES ($1, $2, $3)")
+        .bind(format!("discord:{guild}:456:789"))
+        .bind(&sandbox)
+        .bind(json!({"source":"discordbot"}))
+        .execute(&sessions)
+        .await
+        .unwrap();
+    assert_eq!(
+        create(json!({"owner":"me"})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        create(json!({"name":"DM","delivery_channel":"dm"}))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let default = create(json!({"name":"Default"})).await;
+    assert_eq!(json_body(default).await["data"]["delivery_channel"], "456");
+    let created = create(json!({"name":"Daily report","delivery_channel":"789"})).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let payload = json_body(created).await;
+    assert_eq!(payload["data"]["delivery_channel"], "789");
+    let path = format!(
+        "/scheduled_tasks/{}",
+        payload["data"]["id"].as_str().unwrap()
+    );
+    for invalid in ["", "dm", "C123456789", "18446744073709551616"] {
+        let rejected = write(Method::PATCH, &path, json!({"delivery_channel":invalid})).await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let renamed = write(Method::PATCH, &path, json!({"name":"Usage report"})).await;
+    assert_eq!(json_body(renamed).await["data"]["delivery_channel"], "789");
+    let moved = write(Method::PATCH, &path, json!({"delivery_channel":"999"})).await;
+    assert_eq!(json_body(moved).await["data"]["delivery_channel"], "999");
+    let id =
+        centaur_console_db::decode_oid("tsk", payload["data"]["id"].as_str().unwrap()).unwrap();
+    let start = |request: centaur_console_db::scheduled_tasks::RunRequest| {
+        assert_eq!(request.input["platform"], "discord");
+        assert_eq!(request.input["principal"], identity);
+        assert_eq!(request.input["channel"], "999");
+        async { Ok("run-1".to_owned()) }
+    };
+    let run = run_now(&fixture.pool, id, None, chrono::Utc::now(), start)
+        .await
+        .unwrap();
+    assert!(matches!(run, ManualRun::Started { .. }));
+    sqlx::query("UPDATE scheduled_tasks SET delivery_channel = 'dm' WHERE id = $1")
+        .bind(id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let run = run_now(&fixture.pool, id, None, chrono::Utc::now(), start)
+        .await
+        .unwrap();
+    assert!(matches!(run, ManualRun::Failed(_)));
 }
 
 #[tokio::test]
